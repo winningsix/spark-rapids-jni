@@ -38,7 +38,6 @@ function(ConfigureTest CMAKE_TEST_NAME)
                         "$<$<COMPILE_LANGUAGE:CUDA>:${CUDF_CUDA_FLAGS}>")
     target_include_directories(${CMAKE_TEST_NAME}
                 PRIVATE "$<BUILD_INTERFACE:${SPARK_RAPIDS_JNI_SOURCE_DIR}>"
-                        "$<BUILD_INTERFACE:${SPARK_RAPIDS_JNI_SOURCE_DIR}/include>"
                         "$<BUILD_INTERFACE:${SPARK_RAPIDS_JNI_SOURCE_DIR}/src>")
     set_target_properties(
         ${CMAKE_TEST_NAME}
@@ -104,8 +103,8 @@ endfunction(ConfigureNativeExprTest)
 ###################################################################################################
 
 if(BUILD_NATIVE_LIB)
-  ConfigureNativeExprTest(SPARK33_EXPRESSIONS
-      expressions_spark33.cpp)
+  ConfigureNativeExprTest(NATIVE_EXPRESSIONS
+      native_expressions.cpp)
 endif()
 
 if(NOT TARGET spark_rapids_jni)

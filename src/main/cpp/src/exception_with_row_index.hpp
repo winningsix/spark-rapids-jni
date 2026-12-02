@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2025, NVIDIA CORPORATION.
+ * Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -18,10 +18,37 @@
 
 #include <cudf/types.hpp>
 
-#include <cudf_spark/exception.hpp>
+#include <stdexcept>
 
 namespace spark_rapids_jni {
 
+/**
+ * @brief Exception class indicating which row in a column caused an error.
+ *
+ * Typically it's used in ANSI mode to indicate which row has an error.
+ */
+class exception_with_row_index : public std::runtime_error {
+ public:
+  /**
+   * @brief Constructs a exception_with_row_index with a row index which caused an error.
+   */
+  exception_with_row_index(cudf::size_type row_index)
+    : std::runtime_error(""), _row_index(row_index)
+  {
+  }
+
+  /**
+   * @brief Get the row index which cuased error
+   *
+   * @return cudf::size_type row index
+   */
+  [[nodiscard]] cudf::size_type get_row_index() const { return _row_index; }
+
+ private:
+  cudf::size_type _row_index;
+};
+
+#ifdef JNIEXPORT
 constexpr char const* JNI_EXCEPTION_WITH_ROW_INDEX_CLASS =
   "com/nvidia/spark/rapids/jni/ExceptionWithRowIndex";
 
@@ -46,4 +73,6 @@ constexpr char const* JNI_EXCEPTION_WITH_ROW_INDEX_CLASS =
   }                                                                                         \
   CATCH_SPECIAL_EXCEPTION(env, ret_val)                                                     \
   CATCH_STD_EXCEPTION(env, ret_val)
+#endif
+
 }  // namespace spark_rapids_jni

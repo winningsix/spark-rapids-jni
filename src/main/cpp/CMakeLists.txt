@@ -219,8 +219,6 @@ if(BUILD_JNI OR BUILD_NATIVE_LIB)
     spark_rapids_expr_objs OBJECT
     src/decimal_utils.cu
     src/exception_with_row_index_utilities.cu
-    src/expressions/multiply_spark.cu
-    src/expressions/round_spark.cu
     src/multiply.cu
     src/round_float.cu
     src/utilities.cu
@@ -244,8 +242,7 @@ if(BUILD_JNI OR BUILD_NATIVE_LIB)
 
   target_include_directories(
     spark_rapids_expr_objs
-    PRIVATE "${SPARK_RAPIDS_JNI_SOURCE_DIR}/include"
-            "${SPARK_RAPIDS_JNI_SOURCE_DIR}/src"
+    PRIVATE "${SPARK_RAPIDS_JNI_SOURCE_DIR}/src"
   )
 
   target_include_directories(
@@ -293,6 +290,23 @@ if(BUILD_NATIVE_LIB)
     endif()
   endif()
 
+  set(SPARK_RAPIDS_PUBLIC_HEADERS
+    src/decimal_utils.hpp
+    src/exception_with_row_index.hpp
+    src/exception_with_row_index_utilities.hpp
+    src/multiply.hpp
+    src/round_float.hpp
+  )
+
+  foreach(_pub_hdr IN LISTS SPARK_RAPIDS_PUBLIC_HEADERS)
+    get_filename_component(_pub_hdr_name "${_pub_hdr}" NAME)
+    configure_file(
+      "${SPARK_RAPIDS_JNI_SOURCE_DIR}/${_pub_hdr}"
+      "${SPARK_RAPIDS_JNI_GENERATED_INCLUDE_DIR}/spark_rapids_jni/${_pub_hdr_name}"
+      COPYONLY
+    )
+  endforeach()
+
   add_library(cudf_spark_expr ${_cudf_spark_lib_type} $<TARGET_OBJECTS:spark_rapids_expr_objs>)
   add_library(cudf_spark::cudf_spark_expr ALIAS cudf_spark_expr)
   add_library(cudf_spark::expr ALIAS cudf_spark_expr)
@@ -314,7 +328,7 @@ if(BUILD_NATIVE_LIB)
 
   target_include_directories(
     cudf_spark_expr
-    PUBLIC "$<BUILD_INTERFACE:${SPARK_RAPIDS_JNI_SOURCE_DIR}/include>"
+    PUBLIC "$<BUILD_INTERFACE:${SPARK_RAPIDS_JNI_GENERATED_INCLUDE_DIR}>"
            "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>"
   )
 
@@ -347,8 +361,8 @@ if(BUILD_NATIVE_LIB)
   )
 
   install(
-    DIRECTORY "${SPARK_RAPIDS_JNI_SOURCE_DIR}/include/cudf_spark"
-    DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"
+    FILES ${SPARK_RAPIDS_PUBLIC_HEADERS}
+    DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/spark_rapids_jni"
   )
 
   install(
@@ -501,8 +515,7 @@ target_compile_options(
 # Specify include paths for the current target and dependents
 target_include_directories(
   spark_rapids_jni
-  PRIVATE "${SPARK_RAPIDS_JNI_SOURCE_DIR}/include"
-          "${SPARK_RAPIDS_JNI_SOURCE_DIR}/src"
+  PRIVATE "${SPARK_RAPIDS_JNI_SOURCE_DIR}/src"
           "${CUDFJNI_INCLUDE_DIRS}"
 )
 
