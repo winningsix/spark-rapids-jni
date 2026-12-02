@@ -18,36 +18,12 @@
 
 #include <cudf/types.hpp>
 
+#include <cudf_spark/exception.hpp>
+
 namespace spark_rapids_jni {
 
 constexpr char const* JNI_EXCEPTION_WITH_ROW_INDEX_CLASS =
   "com/nvidia/spark/rapids/jni/ExceptionWithRowIndex";
-
-/**
- * @brief Exception class indicating which row in a column caused an error.
- *
- * Typically it's used in ANSI mode to indicate which row has an error.
- */
-class exception_with_row_index : public std::runtime_error {
- public:
-  /**
-   * @brief Constructs a exception_with_row_index with a row index which caused an error.
-   */
-  exception_with_row_index(cudf::size_type row_index)
-    : std::runtime_error(""), _row_index(row_index)
-  {
-  }
-
-  /**
-   * @brief Get the row index which cuased error
-   *
-   * @return cudf::size_type row index
-   */
-  [[nodiscard]] cudf::size_type get_row_index() const { return _row_index; }
-
- private:
-  cudf::size_type _row_index;
-};
 
 // catch a exception_with_row_index exception and throw a Java exception.
 // This macro is used in JNI functions to throw an ExceptionWithRowIndex if error occurs
