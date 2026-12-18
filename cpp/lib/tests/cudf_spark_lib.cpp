@@ -325,13 +325,66 @@ TEST_F(NativeMultiplyTests, Decimal128RejectsUnsupportedScales)
   EXPECT_THROW(cudf::jni::add_decimal128(s0, s0, 39), std::invalid_argument);
   EXPECT_THROW(cudf::jni::sub_decimal128(s_oob, s0, 0), std::invalid_argument);
 
-  // Individual scales in [-38, 38] whose rounding divisor exponent (40) exceeds 128-bit 10^38
-  EXPECT_THROW(cudf::jni::multiply_decimal128(s_neg20, s_neg20, 0, false), std::invalid_argument);
-  EXPECT_THROW(cudf::jni::divide_decimal128(s_neg20, s0, 20), std::invalid_argument);
-  EXPECT_THROW(cudf::jni::integer_divide_decimal128(s_neg20, s_pos20, 0), std::invalid_argument);
-  EXPECT_THROW(cudf::jni::remainder_decimal128(s_neg20, s0, 20), std::invalid_argument);
-  EXPECT_THROW(cudf::jni::add_decimal128(s_neg20, s0, 20), std::invalid_argument);
-  EXPECT_THROW(cudf::jni::sub_decimal128(s_neg20, s0, 20), std::invalid_argument);
+  auto zero = [](auto result) {
+    cudf::test::fixed_width_column_wrapper<bool> ok{false};
+    CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(result->get_column(0), ok);
+    if (result->get_column(1).type().id() == cudf::type_id::INT64) {
+      cudf::test::fixed_width_column_wrapper<int64_t> expected{0};
+      CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(result->get_column(1), expected);
+    } else {
+      cudf::test::fixed_point_column_wrapper<__int128_t> expected(
+        {0}, numeric::scale_type{result->get_column(1).type().scale()});
+      CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(result->get_column(1), expected);
+    }
+  };
+  zero(cudf::jni::multiply_decimal128(s_neg20, s_neg20, 0, false));
+  zero(cudf::jni::divide_decimal128(s_neg20, s0, 20));
+  zero(cudf::jni::integer_divide_decimal128(s_neg20, s_pos20, 0));
+  zero(cudf::jni::remainder_decimal128(s_neg20, s0, 20));
+  zero(cudf::jni::add_decimal128(s_neg20, s0, 20));
+  zero(cudf::jni::sub_decimal128(s_neg20, s0, 20));
+}
+
+TEST_F(NativeMultiplyTests, WideScaleTies)
+{
+  using Dec   = cudf::test::fixed_point_column_wrapper<__int128_t>;
+  using Scale = numeric::scale_type;
+  Dec high({15, 15, -15, -15}, Scale{20});
+  Dec low({1, -1, 1, -1}, Scale{-38});
+  Dec sum({2, 1, -1, -2}, Scale{21});
+  Dec diff({1, 2, -2, -1}, Scale{21});
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(cudf::jni::add_decimal128(high, low, 21)->get_column(1), sum);
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(cudf::jni::sub_decimal128(high, low, 21)->get_column(1),
+                                      diff);
+  __int128_t const ten20 = __int128_t{10000000000LL} * 10000000000LL;
+  Dec left({ten20, -ten20, ten20}, Scale{-20});
+  Dec right({ten20 / 2, ten20 / 2, ten20 / 2 - 1}, Scale{-20});
+  Dec product({1, -1, 0}, Scale{0});
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(
+    cudf::jni::multiply_decimal128(left, right, 0, false)->get_column(1), product);
+}
+
+TEST_F(NativeMultiplyTests, WideScaleDivisionAndRemainder)
+{
+  using Dec   = cudf::test::fixed_point_column_wrapper<__int128_t>;
+  using Scale = numeric::scale_type;
+  using Flags = cudf::test::fixed_width_column_wrapper<bool>;
+  Dec large({1, -1}, Scale{38});
+  Dec tiny({3, 3}, Scale{-38});
+  Dec remainder({1, -1}, Scale{-38});
+  // 10^76 mod 3 is 1. The remainder keeps the sign of the dividend.
+  auto rem = cudf::jni::remainder_decimal128(large, tiny, -38);
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(rem->get_column(1), remainder);
+  auto overflow = cudf::jni::divide_decimal128(large, tiny, -38);
+  Flags bad{true, true};
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(overflow->get_column(0), bad);
+  __int128_t const ten20 = __int128_t{10000000000LL} * 10000000000LL;
+  Dec divisor({ten20, ten20}, Scale{-2});
+  Dec expected({ten20, -ten20}, Scale{0});
+  auto quotient = cudf::jni::divide_decimal128(large, divisor, 0);
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(quotient->get_column(1), expected);
+  Flags ok{false, false};
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(quotient->get_column(0), ok);
 }
 
 struct NativeRoundTests : public cudf::test::BaseFixture {};

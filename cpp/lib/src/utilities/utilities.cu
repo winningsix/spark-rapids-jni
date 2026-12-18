@@ -17,20 +17,21 @@
 #include "definitions.hpp"
 #include "utilities.hpp"
 
-#include <cudf/detail/utilities/vector_factories.hpp>
 #include <cudf/null_mask.hpp>
 #include <cudf/types.hpp>
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/span.hpp>
 
-#include <rmm/device_uvector.hpp>
+#include <rmm/device_buffer.hpp>
 #include <rmm/device_vector.hpp>
 #include <rmm/exec_policy.hpp>
 
 #include <cuda/functional>
 #include <cuda/memory_resource>
 #include <cuda/stream>
+#include <thrust/iterator/counting_iterator.h>
+#include <thrust/transform.h>
 
 namespace cudf_spark_jni {
 
@@ -58,11 +59,10 @@ std::unique_ptr<cuda::device_buffer<cudf::bitmask_type>> bitmask_bitwise_or(
   }
 
   // move the pointers to the gpu
-  std::vector<cudf::bitmask_type const*> h_input(input.size());
-  std::transform(
-    input.begin(), input.end(), h_input.begin(), [](auto mask) { return mask.data(); });
-  auto d_input = cudf::detail::make_device_uvector_async(
-    h_input, stream, cudf::get_current_device_resource_ref());
+  using mask_ptr = cudf::bitmask_type const*;
+  std::vector<mask_ptr> masks(input.size());
+  std::transform(input.begin(), input.end(), masks.begin(), [](auto mask) { return mask.data(); });
+  rmm::device_buffer d_input(masks.data(), masks.size() * sizeof(mask_ptr), stream, mr);
 
   std::unique_ptr<cuda::device_buffer<cudf::bitmask_type>> out =
     std::make_unique<cuda::device_buffer<cudf::bitmask_type>>(stream, mr, mask_size, cuda::no_init);
@@ -71,7 +71,7 @@ std::unique_ptr<cuda::device_buffer<cudf::bitmask_type>> bitmask_bitwise_or(
                     thrust::make_counting_iterator(0) + mask_size,
                     out->data(),
                     cuda::proclaim_return_type<cudf::bitmask_type>(
-                      [buffers     = d_input.data(),
+                      [buffers     = static_cast<mask_ptr const*>(d_input.data()),
                        num_buffers = input.size()] __device__(cudf::size_type word_index) {
                         cudf::bitmask_type out = buffers[0][word_index];
                         for (auto idx = 1; idx < num_buffers; idx++) {

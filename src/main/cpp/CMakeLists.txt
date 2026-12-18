@@ -343,6 +343,7 @@ add_library(
   src/JoinPrimitivesJni.cpp
   src/NativeFileSourceJni.cpp
   src/NativeParquetJni.cpp
+  src/NativePipelineOpsJni.cpp
   src/NumberConverterJni.cpp
   src/PageablePoolJni.cpp
   src/ParseURIJni.cpp
@@ -503,6 +504,31 @@ add_library(cudfjnistub SHARED src/emptyfile.cpp)
 set_target_properties(cudfjnistub PROPERTIES OUTPUT_NAME "cudfjni")
 target_link_libraries(cudfjnistub -Wl,--no-as-needed $<TARGET_FILE:cudf_spark_jni> -Wl,--as-needed)
 add_dependencies(cudfjnistub cudf_spark_jni)
+
+# Supply the matching cuDF Java classes and runtime dependencies to run the
+# actual JVM against these shared objects without requiring a Maven build.
+set(OPS_CUDF_JAVA_CLASSPATH "" CACHE STRING "Classpath for the pipeline JNI integration test")
+if(CUDF_SPARK_JNI_BUILD_TESTS AND OPS_CUDF_JAVA_CLASSPATH)
+  find_package(Java REQUIRED COMPONENTS Development)
+  set(_ops_classes "${CMAKE_CURRENT_BINARY_DIR}/pipeline-classes")
+  set(_ops_package "com/nvidia/spark/rapids/jni")
+  set(_ops_sources
+    "${CMAKE_CURRENT_SOURCE_DIR}/../java/${_ops_package}/NativePipelineOps.java"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../test/java/${_ops_package}/NativePipelineOpsSmoke.java")
+  add_custom_command(OUTPUT "${_ops_classes}/${_ops_package}/NativePipelineOpsSmoke.class"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${_ops_classes}"
+    COMMAND "${Java_JAVAC_EXECUTABLE}" -cp "${OPS_CUDF_JAVA_CLASSPATH}"
+            -d "${_ops_classes}" ${_ops_sources}
+    DEPENDS ${_ops_sources} VERBATIM)
+  add_custom_target(OPS_PIPELINE_JNI ALL
+    DEPENDS "${_ops_classes}/${_ops_package}/NativePipelineOpsSmoke.class")
+  add_dependencies(OPS_PIPELINE_JNI cudfjnistub)
+  add_test(NAME OPS_PIPELINE_JNI
+    COMMAND "${Java_JAVA_EXECUTABLE}" -ea -Xcheck:jni
+            "-Dai.rapids.cudf.lib-native-dir=$<TARGET_FILE_DIR:cudf_spark_jni>"
+            -cp "${_ops_classes}:${OPS_CUDF_JAVA_CLASSPATH}"
+            com.nvidia.spark.rapids.jni.NativePipelineOpsSmoke)
+endif()
 
 # ##################################################################################################
 # * NVML JNI ---------------------------------------------------------------------------------------

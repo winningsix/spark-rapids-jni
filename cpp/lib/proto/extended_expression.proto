@@ -1,0 +1,109 @@
+// Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+// Wire subset of Substrait ExtendedExpression v0.67. Use a private package so
+// applications can link the full Substrait messages alongside this reader.
+syntax = "proto3";
+package cudf_spark.wire;
+option optimize_for = LITE_RUNTIME;
+
+message ExtendedExpression {
+  repeated Declaration extensions = 2;
+  repeated Reference referred_expr = 3;
+  Schema base_schema = 4;
+  bytes advanced_extensions = 5;
+}
+message Declaration {
+  message Function {
+    uint32 function_anchor = 2;
+    string name = 3;
+  }
+  Function extension_function = 3;
+}
+message Reference { Expression expression = 1; }
+message Schema { Struct structure = 2; }
+message Struct { repeated Type types = 1; }
+message Primitive { uint32 variation = 1; }
+message Timestamp { int32 precision = 1; uint32 variation = 2; }
+message Decimal { int32 scale = 1; int32 precision = 2; uint32 variation = 3; }
+message Type {
+  oneof kind {
+    Primitive boolean = 1;
+    Primitive i8 = 2;
+    Primitive i16 = 3;
+    Primitive i32 = 5;
+    Primitive i64 = 7;
+    Primitive fp32 = 10;
+    Primitive fp64 = 11;
+    Primitive text = 12;
+    Primitive date = 16;
+    Decimal decimal = 24;
+    Timestamp timestamp = 33;
+    Timestamp timestamp_tz = 34;
+  }
+}
+message Expression {
+  oneof rex {
+    Literal literal = 1;
+    Selection selection = 2;
+    Call scalar_function = 3;
+    Conditional if_then = 6;
+    Switch switch_expression = 7;
+    Cast cast = 11;
+  }
+}
+message Literal {
+  oneof value {
+    bool boolean = 1;
+    int32 i8 = 2;
+    int32 i16 = 3;
+    int32 i32 = 5;
+    int64 i64 = 7;
+    float fp32 = 10;
+    double fp64 = 11;
+    string text = 12;
+    Type null_value = 29;
+  }
+}
+message Selection {
+  message Field {
+    int32 field = 1;
+    Segment child = 2;
+  }
+  message Segment { Field struct_field = 2; }
+  Segment direct_reference = 1;
+  message Root {}
+  Root root_reference = 4;
+}
+message Call {
+  message Argument { Expression value = 3; }
+  message Option {
+    string name = 1;
+    repeated string preference = 2;
+  }
+  uint32 function_reference = 1;
+  Type output_type = 3;
+  repeated Argument arguments = 4;
+  repeated Option options = 5;
+}
+message Conditional {
+  message Clause {
+    Expression condition = 1;
+    Expression then = 2;
+  }
+  repeated Clause ifs = 1;
+  Expression otherwise = 2;
+}
+message Switch {
+  message Clause {
+    Literal condition = 1;
+    Expression then = 2;
+  }
+  repeated Clause ifs = 1;
+  Expression otherwise = 2;
+  Expression match = 3;
+}
+message Cast {
+  Type type = 1;
+  Expression input = 2;
+  int32 failure_behavior = 3;
+}

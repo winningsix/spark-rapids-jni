@@ -15,10 +15,11 @@
  */
 
 #include "definitions.hpp"
+#include "decimal_row.cuh"
 
 #include <cudf/column/column_device_view.cuh>
 #include <cudf/column/column_factories.hpp>
-#include <cudf/fixed_point/detail/floating_conversion.hpp>
+#include <cudf/fixed_point/fixed_point.hpp>
 #include <cudf/null_mask.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/transform.hpp>
@@ -445,14 +446,6 @@ void check_decimal128_scale(int64_t scale)
               std::invalid_argument);
 }
 
-// check that the divide is going to do the right thing
-void check_scale_divisor(int64_t source_scale, int64_t target_scale)
-{
-  JNI_EXPECTS(target_scale - source_scale <= max_decimal128_scale,
-              "Scale divisor exceeds 128-bit representation",
-              std::invalid_argument);
-}
-
 void check_decimal128_binary_inputs(cudf::column_view const& a,
                                     cudf::column_view const& b,
                                     int32_t target_scale)
@@ -497,24 +490,40 @@ __device__ bool is_greater_than_decimal_38(chunked256 a)
   return a.gte_unsigned(max_number_for_precision);
 }
 
+// Discard low decimal digits without rounding until the final division.
+// Each divisor fits signed 128 bits. Earlier remainders cannot change a
+// half-up decision because the final divisor is even.
+__device__ chunked256 drop_digits(chunked256 value, int digits, bool round)
+{
+  while (digits > 38) {
+    value = integer_divide(value, pow_ten(38).as_128_bits());
+    digits -= 38;
+  }
+  auto const divisor = pow_ten(digits).as_128_bits();
+  return round ? divide_and_round(value, divisor) : integer_divide(value, divisor);
+}
+
 __device__ chunked256 set_scale_and_round(chunked256 data, int old_scale, int new_scale)
 {
   if (old_scale != new_scale) {
     if (new_scale < old_scale) {
-      int const raise       = old_scale - new_scale;
+      int const raise = old_scale - new_scale;
+      if (raise > 38 || is_greater_than_decimal_38(data)) {
+        if (data[0] || data[1] || data[2] || data[3]) { return pow_ten(38); }
+        return data;
+      }
       auto const multiplier = pow_ten(raise);
       data                  = multiply(data, multiplier);
     } else {
       int const drop = new_scale - old_scale;
-      // `drop` should not exceed 38 thus `10^drop` should fit in __int128_t.
-      auto const divisor = pow_ten(drop).as_128_bits();
-      data               = divide_and_round(data, divisor);
+      data           = drop_digits(data, drop, true);
     }
   }
   return data;
 }
 
 // Functor to add two DECIMAL128 columns with rounding and overflow detection.
+template <cudf_spark::ArithmeticOp op>
 struct dec128_add_sub {
   dec128_add_sub(bool* overflows,
                  cudf::mutable_column_view const& result_view,
@@ -530,28 +539,17 @@ struct dec128_add_sub {
   {
   }
 
-  __device__ void add(chunked256& a, chunked256& b) const { do_add_sub(a, b, false); }
-
-  __device__ void sub(chunked256& a, chunked256& b) const { do_add_sub(a, b, true); }
-
- private:
-  __device__ void do_add_sub(chunked256& a, chunked256& b, bool sub) const
+  __device__ void operator()(cudf::size_type i) const
   {
-    int intermediate_scale = min(a_scale, b_scale);
-    if (a_scale != intermediate_scale) { a = set_scale_and_round(a, a_scale, intermediate_scale); }
-    if (b_scale != intermediate_scale) { b = set_scale_and_round(b, b_scale, intermediate_scale); }
-    if (sub) {
-      // Get 2's complement
-      b.negate();
-    }
-    a.add(b);
-
-    if (result_scale != intermediate_scale) {
-      a = set_scale_and_round(a, intermediate_scale, result_scale);
-    }
+    // An operand can occupy 114 digits after alignment. Do not truncate it
+    // to 256 bits before rounding and checking the result precision.
+    auto const result = cudf_spark::row::decimal(
+      op, a_data[i], b_data[i], -a_scale, -b_scale, -result_scale, 0, pow_ten(38).as_128_bits());
+    overflows[i]   = !result.valid;
+    result_data[i] = result.value;
   }
 
- protected:
+ private:
   // output column for overflow detected
   bool* const overflows;
 
@@ -564,51 +562,8 @@ struct dec128_add_sub {
   int const result_scale;
 };
 
-// Functor to add two DECIMAL128 columns with rounding and overflow detection.
-struct dec128_add : public dec128_add_sub {
-  dec128_add(bool* overflows,
-             cudf::mutable_column_view const& sum_view,
-             cudf::column_view const& a_col,
-             cudf::column_view const& b_col)
-    : dec128_add_sub(overflows, sum_view, a_col, b_col)
-  {
-  }
-
-  __device__ void operator()(cudf::size_type const i) const
-  {
-    chunked256 a(a_data[i]);
-    chunked256 b(b_data[i]);
-
-    chunked256& sum = a;
-    add(a, b);
-
-    overflows[i]   = is_greater_than_decimal_38(sum);
-    result_data[i] = sum.as_128_bits();
-  }
-};
-
-// Functor to sub two DECIMAL128 columns with rounding and overflow detection.
-struct dec128_sub : public dec128_add_sub {
-  dec128_sub(bool* overflows,
-             cudf::mutable_column_view const& sub_view,
-             cudf::column_view const& a_col,
-             cudf::column_view const& b_col)
-    : dec128_add_sub(overflows, sub_view, a_col, b_col)
-  {
-  }
-
-  __device__ void operator()(cudf::size_type const i) const
-  {
-    chunked256 a(a_data[i]);
-    chunked256 b(b_data[i]);
-
-    chunked256& res = a;
-    sub(a, b);
-
-    overflows[i]   = is_greater_than_decimal_38(res);
-    result_data[i] = res.as_128_bits();
-  }
-};
+using dec128_add = dec128_add_sub<cudf_spark::ArithmeticOp::ADD>;
+using dec128_sub = dec128_add_sub<cudf_spark::ArithmeticOp::SUBTRACT>;
 
 // Functor to multiply two DECIMAL128 columns with rounding and overflow detection.
 struct dec128_multiplier {
@@ -654,6 +609,11 @@ struct dec128_multiplier {
       return a_scale + b_scale;
     }();
 
+    if (a_data[i] == 0 || b_data[i] == 0) {
+      overflows[i]    = false;
+      product_data[i] = 0;
+      return;
+    }
     int exponent = prod_scale - mult_scale;
     if (exponent < 0) {
       // we need to multiply, but only if this will not overflow.
@@ -666,11 +626,7 @@ struct dec128_multiplier {
       auto const scale_mult = pow_ten(-exponent);
       product               = multiply(product, scale_mult);
     } else {
-      // `exponent` should not exceed 38 thus `10^exponent` should fit in __int128_t.
-      auto const scale_divisor = pow_ten(exponent).as_128_bits();
-
-      // scale and round to target scale
-      if (scale_divisor != 1) { product = divide_and_round(product, scale_divisor); }
+      if (exponent) { product = drop_digits(product, exponent, true); }
     }
 
     overflows[i]    = is_greater_than_decimal_38(product);
@@ -737,50 +693,39 @@ struct dec128_divider {
       // The first divide is a regular divide
       divmod256 const first_div_result = divide(n, d);
 
-      // Ignore the remainder because we don't need it.
-      auto const scale_divisor = pow_ten(n_shift_exp).as_128_bits();
-
-      // The second divide gets the result into the scale that we care about and does the rounding.
-      chunked256 result;
+      auto const result = drop_digits(first_div_result.quotient, n_shift_exp, !is_int_div);
       if constexpr (is_int_div) {
-        result           = integer_divide(first_div_result.quotient, scale_divisor);
         quotient_data[i] = result.as_64_bits();
       } else {
-        result           = divide_and_round(first_div_result.quotient, scale_divisor);
         quotient_data[i] = result.as_128_bits();
       }
       overflows[i] = is_greater_than_decimal_38(result);
     } else if (n_shift_exp < -38) {
-      // We need to do a multiply before we can divide, but the multiply might
-      // overflow so we do a multiply then a divide and shift the result and
-      // remainder over by the amount left to multiply. It is kind of like long
-      // division, but base 10.
-
-      // First multiply by 10^38 and divide to get a remainder
-      n = multiply(n, chunked256(pow_ten(38)));
-
-      auto const first_div_result = divide(n, d);
-      chunked256 const first_div_r(first_div_result.remainder);
-
-      // now we have to multiply each of these by how much is left
-      int const remaining_exp = (-n_shift_exp) - 38;
-      auto const scale_mult   = pow_ten(remaining_exp);
-      auto result             = multiply(first_div_result.quotient, scale_mult);
-      auto const scaled_div_r = multiply(first_div_r, scale_mult);
-
-      // Now do a second divide on what is left
-      auto const second_div_result = divide(scaled_div_r, d);
-      result.add(second_div_result.quotient);
-
-      if constexpr (is_int_div) {
-        overflows[i]     = is_greater_than_decimal_38(result);
-        quotient_data[i] = result.as_64_bits();
-      } else {
-        // and finally round
-        result = round_from_remainder(result, second_div_result.remainder, scaled_div_r, d);
-        quotient_data[i] = result.as_128_bits();
+      // Long division in blocks of at most 38 decimal places. Keep the
+      // remainder until the last block, including when the shift exceeds 76.
+      auto qr       = divide(n, d);
+      int remaining = -n_shift_exp;
+      while (remaining) {
+        int step    = min(remaining, 38);
+        auto factor = pow_ten(step);
+        if (is_greater_than_decimal_38(qr.quotient)) {
+          overflows[i]     = true;
+          quotient_data[i] = 0;
+          return;
+        }
+        auto result = multiply(qr.quotient, factor);
+        auto part   = divide(multiply(chunked256(qr.remainder), factor), d);
+        result.add(part.quotient);
+        qr = divmod256{result, part.remainder};
+        remaining -= step;
       }
-      overflows[i] = is_greater_than_decimal_38(result);
+      if constexpr (is_int_div) {
+        quotient_data[i] = qr.quotient.as_64_bits();
+      } else {
+        qr.quotient      = round_from_remainder(qr.quotient, qr.remainder, n, d);
+        quotient_data[i] = qr.quotient.as_128_bits();
+      }
+      overflows[i] = is_greater_than_decimal_38(qr.quotient);
     } else {
       // Regular multiply followed by a divide
       if (n_shift_exp < 0) { n = multiply(n, pow_ten(-n_shift_exp)); }
@@ -835,81 +780,25 @@ struct dec128_remainder {
       return;
     }
 
-    // This implementation of remainder uses the JAVA definition of remainder
-    // that Spark relies on. It's *not* the most efficient way of calculating
-    // remainder, but we use this to be consistent with CPU Spark.
-
-    // The algorithm is:
-    // a % b = a - (a // b) * b
-    // Basically we substract the integral_divide result times the divisor from
-    // the dividend
-
-    bool const is_n_neg = n.sign() < 0;
-    bool const is_d_neg = d < 0;
-
-    __int128_t result;
-    // The output scale of remainder is technically the scale of the divisor (b_scale)
-    // But since we want an output scale of rem_scale, we have to do the following:
-    // First, we have to shift the divisor to the desired rem_scale
-    int const d_shift_exp = rem_scale - b_scale;
-    // Then, we have to shift the dividend to compute integer divide
-    // We use the formula from dec128_divider
-    // Start with: quot_scale - (a_scale - b_scale)
-    // Then substitute 0 for quot_scale (integer divide), and rem_scale for b_scale
-    // (since we updated the divisor scale)
-    // 0 - (a_scale - rem_scale)
-    // rem_scale - a_scale
-    int n_shift_exp  = rem_scale - a_scale;
-    __int128_t abs_d = is_d_neg ? -d : d;
-    // Unlike in divide, where we can scale the dividend to get the right result
-    // remainder relies on the scale on the divisor, so we might have to shift the
-    // divisor itself.
-    if (d_shift_exp > 0) {
-      // We need to shift the the scale of the divisor to rem_scale, but
-      // we actual need to round because of how precision is to be handled,
-      // since the new scale is smaller than the old scale
-      auto const scale_divisor = pow_ten(d_shift_exp).as_128_bits();
-      abs_d                    = divide_and_round(chunked256(abs_d), scale_divisor).as_128_bits();
-    } else {
-      // otherwise we are multiplying the bottom by a power of 10, which divides the numerator
-      // by the same power of ten, so we accomodate that in our original n-shift like
-      // divide did before
-      n_shift_exp -= d_shift_exp;
+    // Reduce at the finer input scale, then round once at the output
+    // scale. Reducing between shifts keeps every product within 76 digits.
+    int shift = a_scale - b_scale;
+    if (shift >= 0) {
+      n = chunked256(divide(n, d).remainder);
+      while (shift) {
+        int step = min(38, shift);
+        n        = chunked256(divide(multiply(n, pow_ten(step)), d).remainder);
+        shift -= step;
+      }
+    } else if (shift > -38) {
+      auto denominator = multiply(chunked256(d), pow_ten(-shift));
+      if (!is_greater_than_decimal_38(denominator)) {
+        n = chunked256(divide(n, denominator.as_128_bits()).remainder);
+      }
     }
-    // For remainder, we should do the computation using positive numbers only, and then
-    // switch the sign based on [n] *only*.
-    chunked256 abs_n = n;
-    if (is_n_neg) { abs_n.negate(); }
-    chunked256 int_div_result;
-    if (n_shift_exp > 0) {
-      divmod256 const first_div_result = divide(abs_n, abs_d);
-
-      // Ignore the remainder because we don't need it.
-      auto const scale_divisor = pow_ten(n_shift_exp).as_128_bits();
-
-      // The second divide gets the result into the scale that we care about and does the rounding.
-      int_div_result = integer_divide(first_div_result.quotient, scale_divisor);
-    } else {
-      if (n_shift_exp < 0) { abs_n = multiply(abs_n, pow_ten(-n_shift_exp)); }
-      int_div_result = integer_divide(abs_n, abs_d);
-    }
-    // Multiply the integer divide result by abs(divisor)
-    chunked256 less_n = multiply(int_div_result, chunked256(abs_d));
-
-    if (d_shift_exp < 0) {
-      // scale less_n up to equal it to same scale since we were technically scaling up
-      // the divisor earlier (even though we only shifted n)
-      less_n = multiply(less_n, pow_ten(-d_shift_exp));
-    }
-    // Subtract our integer divide result from n by adding the negated
-    less_n.negate();
-    abs_n.add(less_n);
-    // This should almost never overflow, but we check anyways
-    overflows[i] = is_greater_than_decimal_38(abs_n);
-    result       = abs_n.as_128_bits();
-    // Change the sign of the result based on n
-    if (is_n_neg) { result = -result; }
-    remainder_data[i] = result;
+    auto result       = set_scale_and_round(n, min(a_scale, b_scale), rem_scale);
+    overflows[i]      = is_greater_than_decimal_38(result);
+    remainder_data[i] = result.as_128_bits();
   }
 
  private:
@@ -936,7 +825,6 @@ std::unique_ptr<cudf::table> multiply_decimal128(cudf::column_view const& a,
                                                  cuda::mr::device_resource_ref mr)
 {
   check_decimal128_binary_inputs(a, b, product_scale);
-  check_scale_divisor(int64_t{a.type().scale()} + b.type().scale(), product_scale);
   auto const num_rows = a.size();
   auto [result_null_mask, result_null_count] =
     cudf::bitmask_and(cudf::table_view{{a, b}}, stream, mr);
@@ -973,7 +861,6 @@ std::unique_ptr<cudf::table> divide_decimal128(cudf::column_view const& a,
                                                cuda::mr::device_resource_ref mr)
 {
   check_decimal128_binary_inputs(a, b, quotient_scale);
-  check_scale_divisor(int64_t{a.type().scale()} - b.type().scale(), quotient_scale);
   auto const num_rows = a.size();
   auto [result_null_mask, result_null_count] =
     cudf::bitmask_and(cudf::table_view{{a, b}}, stream, mr);
@@ -1013,7 +900,6 @@ std::unique_ptr<cudf::table> integer_divide_decimal128(cudf::column_view const& 
               "integer_divide_decimal128 requires quotient_scale == 0",
               std::invalid_argument);
   check_decimal128_binary_inputs(a, b, quotient_scale);
-  check_scale_divisor(int64_t{a.type().scale()} - b.type().scale(), quotient_scale);
   auto const num_rows = a.size();
   auto [result_null_mask, result_null_count] =
     cudf::bitmask_and(cudf::table_view{{a, b}}, stream, mr);
@@ -1049,8 +935,6 @@ std::unique_ptr<cudf::table> remainder_decimal128(cudf::column_view const& a,
                                                   cuda::mr::device_resource_ref mr)
 {
   check_decimal128_binary_inputs(a, b, remainder_scale);
-  check_scale_divisor(b.type().scale(), remainder_scale);
-  check_scale_divisor(a.type().scale(), std::max(b.type().scale(), remainder_scale));
   auto const num_rows = a.size();
   auto [result_null_mask, result_null_count] =
     cudf::bitmask_and(cudf::table_view{{a, b}}, stream, mr);
@@ -1089,7 +973,6 @@ std::unique_ptr<cudf::table> add_decimal128(cudf::column_view const& a,
   JNI_EXPECTS(b.type().id() == cudf::type_id::DECIMAL128, "not a DECIMAL128 column");
   check_add_sub_scale_diff(a.type().scale(), b.type().scale());
   check_decimal128_binary_inputs(a, b, target_scale);
-  check_scale_divisor(std::min(a.type().scale(), b.type().scale()), target_scale);
   auto const num_rows = a.size();
   auto [result_null_mask, result_null_count] =
     cudf::bitmask_and(cudf::table_view{{a, b}}, stream, mr);
@@ -1128,7 +1011,6 @@ std::unique_ptr<cudf::table> sub_decimal128(cudf::column_view const& a,
   JNI_EXPECTS(b.type().id() == cudf::type_id::DECIMAL128, "not a DECIMAL128 column");
   check_add_sub_scale_diff(a.type().scale(), b.type().scale());
   check_decimal128_binary_inputs(a, b, target_scale);
-  check_scale_divisor(std::min(a.type().scale(), b.type().scale()), target_scale);
   auto const num_rows = a.size();
   auto [result_null_mask, result_null_count] =
     cudf::bitmask_and(cudf::table_view{{a, b}}, stream, mr);
@@ -1159,8 +1041,42 @@ std::unique_ptr<cudf::table> sub_decimal128(cudf::column_view const& a,
 
 namespace {
 
-using namespace numeric;
-using namespace numeric::detail;
+// Apply the decimal multiplier before discarding binary fractional bits.
+// The input bound limits the widened integer to 2 * 10^76.
+__device__ __uint128_t scale_binary(uint64_t significand, int exponent, int scale)
+{
+  auto value = chunked256(significand);
+  if (scale < 0) { value = multiply(value, pow_ten(-scale)); }
+  if (exponent <= -256) { return 0; }
+  chunked256 shifted(0);
+  int const words = abs(exponent) / 64;
+  int const bits  = abs(exponent) % 64;
+  for (int i = 0; i < 4 - words; ++i) {
+    if (exponent < 0) {
+      shifted[i] = value[i + words] >> bits;
+      if (bits && i + words < 3) { shifted[i] |= value[i + words + 1] << (64 - bits); }
+    } else {
+      shifted[i + words] = value[i] << bits;
+      if (bits && i) { shifted[i + words] |= value[i - 1] >> (64 - bits); }
+    }
+  }
+  if (scale > 0) { shifted = divide_unsigned(shifted, pow_ten(scale).as_128_bits()).quotient; }
+  return static_cast<__uint128_t>(shifted.as_128_bits());
+}
+
+template <typename T>
+__host__ __device__ T times_ten(T value, int count)
+{
+  for (int i = 0; i < count; ++i) { value *= 10; }
+  return value;
+}
+
+template <typename T>
+__device__ T drop_digits(T value, int count)
+{
+  for (int i = 0; i < count; ++i) { value /= 10; }
+  return value;
+}
 
 /**
  * @brief Perform floating-point to integer decimal conversion, matching Spark behavior.
@@ -1187,14 +1103,12 @@ __device__ inline auto scaled_round(FloatType input, int32_t pow10, double scale
   using intermediate_type =
     cuda::std::conditional_t<cuda::std::is_same_v<IntType, std::int32_t>, std::int64_t, __int128_t>;
   // Extract components of the (double-ized) floating point number
-  using converter        = floating_converter<double>;
-  auto const integer_rep = converter::bit_cast_to_integer(static_cast<double>(input));
-  if (converter::is_zero(integer_rep)) { return 0; }
-
-  // Note that the significand here is an unsigned integer with sizeof(double)
-  auto const [significand, floating_pow2] = converter::get_significand_and_pow2(integer_rep);
-
+  if (input == 0) { return 0; }
   auto const unsigned_floating = (input < 0) ? -input : input;
+  int binary_exponent;
+  auto const fraction = frexp(static_cast<double>(unsigned_floating), &binary_exponent);
+  auto const significand = static_cast<uint64_t>(fraction * 0x1p53);
+  int const floating_pow2 = binary_exponent - 53;
   // The scale can be negative. Integer power helpers cannot represent a reciprocal.
   auto const rounding_wont_overflow =
     10.0 * scaled_abs < static_cast<double>(cuda::std::numeric_limits<IntType>::max());
@@ -1227,17 +1141,7 @@ __device__ inline auto scaled_round(FloatType input, int32_t pow10, double scale
   // Main algorithm: Apply the powers of 2 and 10 (except for the last power-of-10).
   // Use larger intermediate type for conversion to avoid overflow for last power-of-10.
   cuda::std::make_unsigned_t<intermediate_type> magnitude =
-    [&, base2_value = base2_value, pow2 = pow2] {
-      if constexpr (cuda::std::is_same_v<IntType, std::int32_t>) {
-        return rounding_wont_overflow ? convert_floating_to_integral_shifting<IntType, double>(
-                                          base2_value, shifting_pow10, pow2)
-                                      : convert_floating_to_integral_shifting<std::int64_t, double>(
-                                          base2_value, shifting_pow10, pow2);
-      } else {
-        return convert_floating_to_integral_shifting<__int128_t, double>(
-          base2_value, shifting_pow10, pow2);
-      }
-    }();
+    scale_binary(base2_value, pow2, shifting_pow10);
 
   // Spark wants to floor the last digits of the output, clearing data that was beyond the
   // precision that was available in double.
@@ -1273,21 +1177,21 @@ __device__ inline auto scaled_round(FloatType input, int32_t pow10, double scale
         // If it was not a whole number, we already added 1/2 a bit at higher precision than this
         // earlier.
         if (is_whole_number) {
-          magnitude += multiply_power10<IntType>(decltype(magnitude)(5), floor_pow10);
+          magnitude += times_ten(decltype(magnitude)(5), floor_pow10);
         }
       } else {
         // Input was float: we didn't add a half-bit earlier, so round at the edge of precision
         // here.
-        magnitude += multiply_power10<IntType>(decltype(magnitude)(5), floor_pow10);
+        magnitude += times_ten(decltype(magnitude)(5), floor_pow10);
       }
 
       // +1: Divide the last power-of-10 that we postponed earlier to do rounding.
-      auto const truncated = divide_power10<IntType>(magnitude, floor_pow10 + 1);
-      magnitude            = multiply_power10<IntType>(truncated, floor_pow10);
+      auto const truncated = drop_digits(magnitude, floor_pow10 + 1);
+      magnitude            = times_ten(truncated, floor_pow10);
     }
   } else if (floor_pow10 > 0) {
-    auto const truncated = divide_power10<IntType>(magnitude, floor_pow10);
-    magnitude            = multiply_power10<IntType>(truncated, floor_pow10);
+    auto const truncated = drop_digits(magnitude, floor_pow10);
+    magnitude            = times_ten(truncated, floor_pow10);
   }
 
   // The caller must check precision before narrowing or applying the sign.
@@ -1318,7 +1222,7 @@ struct floating_point_to_decimal_fn {
     // including DECIMAL128. Leave rounding-boundary decisions to the exact integer check below.
     // 2 * 10^38 fits UINT128, and the extra-digit path has its own tighter safety check.
     if (input_abs >= coarse_input_bound) {
-      *failure_row_id = idx;
+      atomicMin(failure_row_id, idx);
       validity[idx]   = false;
       return DecimalRepType{0};
     }
@@ -1326,7 +1230,7 @@ struct floating_point_to_decimal_fn {
     auto const scaled_abs = input_abs * scale_factor;
     auto const magnitude  = scaled_round<FloatType, DecimalRepType>(x, -decimal_places, scaled_abs);
     auto const is_out_of_bound = magnitude >= static_cast<decltype(magnitude)>(exclusive_bound);
-    if (is_out_of_bound) { *failure_row_id = idx; }
+    if (is_out_of_bound) { atomicMin(failure_row_id, idx); }
     validity[idx] = !is_out_of_bound;
     if (is_out_of_bound) { return DecimalRepType{0}; }
 
@@ -1371,7 +1275,7 @@ struct floating_point_to_decimal_dispatcher {
     auto const d_input_ptr =
       cudf::column_device_view::create(input, stream, cudf::get_current_device_resource_ref());
     auto const exclusive_bound = static_cast<DecimalRepType>(
-      multiply_power10<DecimalRepType>(cuda::std::make_unsigned_t<DecimalRepType>{1}, precision));
+      times_ten(cuda::std::make_unsigned_t<DecimalRepType>{1}, precision));
 
     auto const scale_factor       = std::pow(10.0, static_cast<double>(decimal_places));
     auto const coarse_input_bound = 2.0 * static_cast<double>(exclusive_bound) / scale_factor;
@@ -1406,7 +1310,7 @@ std::pair<std::unique_ptr<cudf::column>, cudf::size_type> floating_point_to_deci
 
   auto const decimal_places         = static_cast<int32_t>(decimal_places_wide);
   auto const default_mr             = cudf::get_current_device_resource_ref();
-  auto const initial_failure_row_id = cudf::size_type{-1};
+  auto const initial_failure_row_id = input.size();
 
   rmm::device_uvector<bool> validity(input.size(), stream, default_mr);
   rmm::device_scalar<cudf::size_type> failure_row_id(initial_failure_row_id, stream, default_mr);
@@ -1426,7 +1330,8 @@ std::pair<std::unique_ptr<cudf::column>, cudf::size_type> floating_point_to_deci
     cudf::bools_to_mask(cudf::device_span<bool const>(validity), stream, mr);
   if (null_count > 0) { output->set_null_mask(std::move(*null_mask), null_count); }
 
-  return {std::move(output), failure_row_id.value(stream)};
+  auto const first = failure_row_id.value(stream);
+  return {std::move(output), first == input.size() ? -1 : first};
 }
 
 }  // namespace cudf::jni

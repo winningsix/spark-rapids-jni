@@ -15,11 +15,13 @@
  */
 
 #include "definitions.hpp"
+#include "row.cuh"
 #include "utilities.hpp"
 
 #include <cudf/column/column_device_view.cuh>
 #include <cudf/column/column_factories.hpp>
-#include <cudf/detail/iterator.cuh>
+#include <cudf/scalar/scalar.hpp>
+#include <cuda/std/utility>
 #include <cudf/transform.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
@@ -55,85 +57,18 @@ void check_multiply_inputs(cudf::data_type left_type,
               "Cannot enable both ANSI mode and TRY mode at the same time");
 }
 
-/**
- * @brief Multiply two int8_t or int16_t values with overflow check.
- * Set `valid` to false if overflow occurs.
- */
 template <typename T>
-  requires(cuda::std::same_as<T, int8_t> || cuda::std::same_as<T, int16_t>)
-__device__ void multiply(T x, T y, bool check_overflow, bool* valid, T* result)
+__device__ T product(T x, T y, bool check_overflow, bool& valid)
 {
-  // when int8_t * int8_t or int16_t * int16_t, the result is promoted to int type.
-  int32_t r = x * y;
-  if (check_overflow &&
-      (r < cuda::std::numeric_limits<T>::min() || r > cuda::std::numeric_limits<T>::max())) {
-    *valid = false;  // overflow in ansi mode
+  if constexpr (cuda::std::is_floating_point_v<T>) {
+    valid = true;
+    return x * y;
   } else {
-    *valid  = true;
-    *result = static_cast<T>(r);
+    auto const mode = check_overflow ? cudf_spark::EvalMode::TRY : cudf_spark::EvalMode::LEGACY;
+    auto const r = cudf_spark::row::integer(cudf_spark::ArithmeticOp::MULTIPLY, x, y, mode, 0);
+    valid = r.valid;
+    return r.value;
   }
-}
-
-/**
- * @brief Multiply two int32_t values with overflow check.
- * Set `valid` to false if overflow occurs.
- */
-template <cuda::std::same_as<int32_t> T>
-__device__ void multiply(T x, T y, bool check_overflow, bool* valid, T* result)
-{
-  if (check_overflow) {
-    int64_t r = static_cast<int64_t>(x) * static_cast<int64_t>(y);
-    if (auto r_cast = static_cast<int>(r); static_cast<long>(r_cast) == r) {
-      *valid  = true;
-      *result = r_cast;
-    } else {
-      *valid = false;  // overflow in ansi mode
-    }
-  } else {
-    *valid  = true;
-    *result = x * y;
-  }
-}
-
-__device__ bool is_multiply_overflow(int64_t a, int64_t b)
-{
-  constexpr auto int64_min = cuda::std::numeric_limits<int64_t>::min();
-  constexpr auto int64_max = cuda::std::numeric_limits<int64_t>::max();
-
-  if (a > 0 && b > 0 && a > int64_max / b) return true;  // Positive overflow
-  if (a < 0 && b < 0 && a < int64_max / b) return true;  // Negative overflow
-  if (a > 0 && b < 0 && b < int64_min / a) return true;  // Mixed sign overflow
-  if (a < 0 && b > 0 && a < int64_min / b) return true;  // Mixed sign overflow
-
-  return false;
-}
-
-/**
- * @brief Multiply two int64_t values with overflow check.
- * Set `valid` to false if overflow occurs.
- */
-template <cuda::std::same_as<int64_t> T>
-__device__ void multiply(T x, T y, bool check_overflow, bool* valid, T* result)
-{
-  if (check_overflow && is_multiply_overflow(x, y)) {
-    *valid = false;  // overflow
-    return;
-  }
-
-  *valid  = true;
-  *result = x * y;
-}
-
-/**
- * @brief Multiply two float values.
- * `check_overflow` is ignored for float multiplication.
- */
-template <typename T>
-  requires(cuda::std::same_as<T, float> || cuda::std::same_as<T, double>)
-__device__ void multiply(T x, T y, bool check_overflow, bool* valid, T* result)
-{
-  *valid  = true;
-  *result = x * y;
 }
 
 /**
@@ -157,7 +92,7 @@ struct multiply_fn {
       return;
     }
 
-    multiply<T>(left_value, right_value, check_overflow, &validity[row_idx], &results[row_idx]);
+    results[row_idx] = product<T>(left_value, right_value, check_overflow, validity[row_idx]);
   }
 };
 
@@ -175,7 +110,8 @@ struct multiply_no_validity_fn {
   {
     [[maybe_unused]] auto const [left_value, left_valid]   = left_accessor[row_idx];
     [[maybe_unused]] auto const [right_value, right_valid] = right_accessor[row_idx];
-    results[row_idx]                                       = left_value * right_value;
+    bool valid;
+    results[row_idx] = product<T>(left_value, right_value, false, valid);
   }
 };
 
@@ -228,6 +164,22 @@ std::unique_ptr<cudf::column> multiply_impl(cudf::data_type type,
   return result;
 }
 
+template <typename T>
+struct scalar_accessor {
+  explicit scalar_accessor(cudf::scalar const& scalar)
+    : value(static_cast<cudf::numeric_scalar<T> const&>(scalar).data()),
+      valid(scalar.validity_data())
+  {
+  }
+
+  __device__ cuda::std::pair<T, bool> operator[](int) const {
+    return {*valid ? *value : T{}, *valid};
+  }
+
+  T const* value;
+  bool const* valid;
+};
+
 /**
  * @brief Operator for multiply(cv, cv).
  */
@@ -277,7 +229,7 @@ struct dispatch_multiply {
         }
       }
     } else if (left_cv != nullptr && right_scalar != nullptr) {
-      auto const right_accessor = cudf::detail::make_pair_iterator<T>(*right_scalar);
+      auto const right_accessor = scalar_accessor<T>(*right_scalar);
       auto const left_cdv =
         cudf::column_device_view::create(*left_cv, stream, cudf::get_current_device_resource_ref());
       bool const both_valid =
@@ -292,7 +244,7 @@ struct dispatch_multiply {
           type, num_rows, left_accessor, right_accessor, check_overflow, both_valid, stream, mr);
       }
     } else if (left_scalar != nullptr && right_cv != nullptr) {
-      auto const left_accessor = cudf::detail::make_pair_iterator<T>(*left_scalar);
+      auto const left_accessor = scalar_accessor<T>(*left_scalar);
       auto const right_cdv     = cudf::column_device_view::create(
         *right_cv, stream, cudf::get_current_device_resource_ref());
       bool const both_valid =

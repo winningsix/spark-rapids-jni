@@ -181,21 +181,96 @@ endif()
 
 add_library(
   cudf_spark_lib ${_cudf_spark_lib_type}
+  src/arithmetic/arithmetic.cu
+  src/cast/cast.cu
+  src/conditionals/column_handle.cpp
+  src/conditionals/conditionals.cu
+  src/datetime/datetime.cu
+  src/datetime/session_format.cu
+  src/datetime/session_timezone.cpp
+  src/json/json_eval.cu
+  src/ops/agg_window.cu
+  src/ops/frames.cu
+  src/ops/io_parquet.cu
+  src/ops/join_chain.cu
+  src/ops/join_chain_executor.cu
+  src/ops/parquet_io.cu
+  src/ops/parquet_sink.cpp
+  src/ops/partial_stage.cu
+  src/ops/shuffle_router.cu
+  src/ops/subgraph_executor.cu
+  src/strings/strings.cu
   src/arithmetic/decimal_utils.cu
+  src/cast/checked.cu
+  src/strings/scalars.cpp
+  src/datetime/format.cu
+  src/datetime/timezone.cpp
   src/arithmetic/multiply.cu
   src/arithmetic/round_float.cu
   src/json/json_path.cpp
+  src/data/materialize.cpp
+  src/interop/arrow_device.cu
   src/utilities/exception_with_row_index_utilities.cu
   src/utilities/utilities.cu
 )
 add_library(cudf_spark::cudf_spark_lib ALIAS cudf_spark_lib)
+find_library(OPS_LZ4_LIBRARY NAMES lz4 REQUIRED)
+if(NOT TARGET nvcomp::nvcomp AND NOT TARGET nvcomp::nvcomp_static)
+  find_package(nvcomp CONFIG REQUIRED)
+endif()
+find_path(NVJITLINK_INCLUDE_DIR nvJitLink.h HINTS ${CUDAToolkit_INCLUDE_DIRS} REQUIRED)
+set_source_files_properties(src/expr/jit.cpp PROPERTIES INCLUDE_DIRECTORIES "${NVJITLINK_INCLUDE_DIR}")
+find_path(ARROW_ABI_INCLUDE_DIR arrow/c/abi.h REQUIRED)
+target_include_directories(cudf_spark_lib SYSTEM PRIVATE "${ARROW_ABI_INCLUDE_DIR}")
+target_link_libraries(cudf_spark_lib PRIVATE "${OPS_LZ4_LIBRARY}")
+if(TARGET nvcomp::nvcomp)
+  target_link_libraries(cudf_spark_lib PRIVATE nvcomp::nvcomp)
+else()
+  target_link_libraries(cudf_spark_lib PRIVATE nvcomp::nvcomp_static)
+endif()
+# V1 page headers use the compact protocol from the matching cuDF source.
+set_source_files_properties(src/ops/parquet_sink.cpp PROPERTIES
+  INCLUDE_DIRECTORIES "${CUDF_DIR}/cpp/src/io/parquet")
+
+find_package(Protobuf CONFIG REQUIRED)
+protobuf_generate(LANGUAGE cpp APPEND_PATH OUT_VAR expression_proto PROTOS proto/extended_expression.proto)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS src/expr/eval.cuh)
+file(READ src/expr/eval.cuh DEVICE_SOURCE)
+configure_file(src/expr/source.hpp.in source.hpp @ONLY)
+target_sources(cudf_spark_lib PRIVATE ${expression_proto} src/expr/engine.cpp src/expr/jit.cpp
+                                      src/expr/execute.cu src/expr/json.cu)
+target_include_directories(cudf_spark_lib PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+target_link_libraries(cudf_spark_lib PRIVATE protobuf::libprotobuf-lite CUDA::cuda_driver
+                                             CUDA::nvrtc CUDA::nvJitLink)
 
 target_sources(
   cudf_spark_lib
   PUBLIC FILE_SET HEADERS
          BASE_DIRS "${CUDF_SPARK_LIB_SOURCE_DIR}/include"
          FILES
+           "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/arithmetic.hpp"
+           "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/cast.hpp"
+           "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/conditionals.hpp"
+           "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/datetime.hpp"
+           "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/json_eval.hpp"
+           "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/ops/agg_window.hpp"
+           "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/ops/batch.hpp"
+           "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/ops/io_parquet.hpp"
+           "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/ops/join_chain.hpp"
+           "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/ops/join_chain_executor.hpp"
+           "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/ops/parquet_io.hpp"
+           "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/ops/partial_stage.hpp"
+           "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/ops/shuffle_router.hpp"
+           "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/ops/subgraph_executor.hpp"
+           "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/strings.hpp"
            "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/decimal_utils.hpp"
+           "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/data/logical_type.hpp"
+           "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/data/column_handle.hpp"
+           "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/data/batch_view.hpp"
+           "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/runtime/exec_context.hpp"
+           "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/interop/arrow_device.hpp"
+           "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/expr/engine.hpp"
+           "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/expr/scalars.hpp"
            "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/exception_with_row_index.hpp"
            "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/exception_with_row_index_utilities.hpp"
            "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/json_path.hpp"

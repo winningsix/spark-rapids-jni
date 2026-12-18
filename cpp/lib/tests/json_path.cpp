@@ -4,6 +4,9 @@
  */
 
 #include <cudf_spark/json_path.hpp>
+#include <cudf_spark/json_eval.hpp>
+#include <cudf_test/column_wrapper.hpp>
+#include <cudf_test/column_utilities.hpp>
 #include <gtest/gtest.h>
 
 #include <format>
@@ -21,6 +24,14 @@ using cudf_spark_jni::json_path_status;
 using cudf_spark_jni::MAX_JSON_PATH_DEPTH;
 using cudf_spark_jni::parse_json_path;
 using cudf_spark_jni::path_instruction_type;
+
+TEST(JsonPathTest, QuotedFieldExecution)
+{
+  cudf::test::strings_column_wrapper input{R"({"a.b":[1,2]})", R"({"a":{"b":[3]}})", R"({"a.b":[4]})"};
+  auto result = cudf_spark_jni::get_json_object(cudf_spark_jni::ColumnHandle{input}, "$['a.b'][0]");
+  cudf::test::strings_column_wrapper expected{{"1", "", "4"}, {1, 0, 1}};
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*result, expected);
+}
 
 TEST(JsonPathTest, ValidPathsAndWhitespaceParity)
 {

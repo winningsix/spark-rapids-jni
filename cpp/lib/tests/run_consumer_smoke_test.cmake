@@ -22,8 +22,30 @@ endif()
 # exported CMake config/targets contain no hardcoded install-staging paths.
 file(RENAME "${_stage_dir}" "${_reloc_dir}")
 
-# Verify the exact 6-header public allowlist and confirm private headers were not installed.
+# Verify the exact public allowlist and confirm private headers were not installed.
 set(_expected_headers
+  arithmetic.hpp
+  cast.hpp
+  conditionals.hpp
+  datetime.hpp
+  json_eval.hpp
+  ops/agg_window.hpp
+  ops/batch.hpp
+  ops/io_parquet.hpp
+  ops/join_chain.hpp
+  ops/join_chain_executor.hpp
+  ops/parquet_io.hpp
+  ops/partial_stage.hpp
+  ops/shuffle_router.hpp
+  ops/subgraph_executor.hpp
+  strings.hpp
+  data/logical_type.hpp
+  data/batch_view.hpp
+  data/column_handle.hpp
+  runtime/exec_context.hpp
+  interop/arrow_device.hpp
+  expr/engine.hpp
+  expr/scalars.hpp
   decimal_utils.hpp
   exception_with_row_index.hpp
   exception_with_row_index_utilities.hpp
@@ -31,7 +53,7 @@ set(_expected_headers
   multiply.hpp
   round_float.hpp
 )
-file(GLOB _installed_paths RELATIVE "${_reloc_dir}/include/cudf_spark"
+file(GLOB_RECURSE _installed_paths RELATIVE "${_reloc_dir}/include/cudf_spark"
      "${_reloc_dir}/include/cudf_spark/*")
 list(SORT _installed_paths)
 list(SORT _expected_headers)
