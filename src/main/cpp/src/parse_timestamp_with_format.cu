@@ -39,10 +39,10 @@
 #include <rmm/exec_policy.hpp>
 
 #include <cuda/atomic>
-#include <cuda/buffer>
 #include <cuda/memory_resource>
 #include <cuda/std/bit>
 #include <cuda/std/limits>
+#include <cuda/std/optional>
 #include <cuda/stream>
 #include <cuda_runtime_api.h>
 #include <thrust/for_each.h>
@@ -567,7 +567,7 @@ __device__ bool walk_tokens(unsigned char const* p,
 }
 
 struct timestamp_timezone_view {
-  cudf::column_device_view const* timezone_columns;
+  cuda::std::optional<cudf::table_device_view> timezone_columns;
   cudf::size_type timezone_index;
   int32_t default_offset_seconds;
   bool has_explicit_offset;
@@ -578,8 +578,8 @@ struct timestamp_timezone_view {
     if constexpr (UseRegion) {
       return convert_timestamp<cudf::timestamp_s>(
                cudf::timestamp_s{cudf::duration_s{seconds}},
-               cudf::lists_column_device_view{timezone_columns[0]},
-               cudf::lists_column_device_view{timezone_columns[1]},
+               cudf::lists_column_device_view{timezone_columns->column(0)},
+               cudf::lists_column_device_view{timezone_columns->column(1)},
                timezone_index,
                true)
         .time_since_epoch()
@@ -591,8 +591,8 @@ struct timestamp_timezone_view {
 };
 
 struct timestamp_device_views {
-  std::unique_ptr<cuda::device_buffer<std::byte>> storage;
-  cudf::column_device_view const* input;
+  decltype(cudf::column_device_view::create(cudf::column_view{})) input;
+  decltype(cudf::table_device_view::create(cudf::table_view{})) transitions;
   timestamp_timezone_view timezone;
 };
 
@@ -603,7 +603,12 @@ timestamp_device_views make_timestamp_device_views(cudf::strings_column_view con
                                                    cuda::mr::device_resource_ref mr)
 {
   bool const use_region = timezone.transitions != nullptr && !has_explicit_offset;
-  std::vector<cudf::column_view> views{input.parent()};
+  // Separate owners allow different row counts without relying on a private
+  // cuDF instantiation of the device view factory.
+  timestamp_device_views views{cudf::column_device_view::create(input.parent(), stream, mr),
+                               {},
+                               {cuda::std::nullopt, timezone.index, timezone.offset_seconds,
+                                has_explicit_offset}};
   if (use_region) {
     JNI_EXPECTS(timezone.transitions->num_columns() == 2, "timezone table must have two columns");
     JNI_EXPECTS(timezone.transitions->column(0).type().id() == cudf::type_id::LIST &&
@@ -611,26 +616,15 @@ timestamp_device_views make_timestamp_device_views(cudf::strings_column_view con
                 "timezone table columns must be LIST columns");
     JNI_EXPECTS(timezone.index >= 0 && timezone.index < timezone.transitions->num_rows(),
                 "timezone index is out of range");
-    views.push_back(timezone.transitions->column(0));
-    views.push_back(timezone.transitions->column(1));
+    views.transitions = cudf::table_device_view::create(*timezone.transitions, stream, mr);
+    views.timezone.timezone_columns.emplace(*views.transitions);
   }
-  // A span permits the input and timezone columns to have different row counts.
-  // The synchronous helper completes the single metadata upload before staging is released.
-  auto [storage, columns] =
-    cudf::create_column_device_views<cudf::column_device_view,
-                                     cudf::host_span<cudf::column_view const>>(
-      {views.data(), views.size()}, stream, mr);
-  return {std::move(storage),
-          columns,
-          {use_region ? columns + 1 : nullptr,
-           timezone.index,
-           timezone.offset_seconds,
-           has_explicit_offset}};
+  return views;
 }
 
 template <bool UseRegion, bool CheckConflicts>
 struct parse_with_format_fn {
-  cudf::column_device_view const* d_strings;
+  cudf::column_device_view d_strings;
   cudf::device_span<format_token const> tokens;
   cudf::device_span<format_token const> legacy_tokens;
   uint32_t* first_exception_row;
@@ -693,11 +687,11 @@ struct parse_with_format_fn {
 
   __device__ void operator()(cudf::size_type idx) const
   {
-    if (d_strings->is_null(idx)) {
+    if (d_strings.is_null(idx)) {
       set_invalid(idx);
       return;
     }
-    auto const sv = d_strings->element<cudf::string_view>(idx);
+    auto const sv = d_strings.element<cudf::string_view>(idx);
     auto const* p = reinterpret_cast<unsigned char const*>(sv.data());
 
     cudf::timestamp_us parsed;
@@ -833,7 +827,7 @@ std::unique_ptr<cudf::column> parse_timestamp_strings_with_format_impl(
       thrust::make_counting_iterator(0),
       num_rows,
       parse_with_format_fn<decltype(region_tag)::value, decltype(conflicts_tag)::value>{
-        views.input,
+        *views.input,
         cudf::device_span<format_token const>{device_tokens.data(), num_tokens},
         cudf::device_span<format_token const>{device_tokens.data() + num_tokens,
                                               device_tokens.size() - num_tokens},
@@ -844,7 +838,7 @@ std::unique_ptr<cudf::column> parse_timestamp_strings_with_format_impl(
         views.timezone});
   };
   auto dispatch = [&](auto conflicts_tag) {
-    if (views.timezone.timezone_columns != nullptr) {
+    if (views.timezone.timezone_columns.has_value()) {
       launch(std::true_type{}, conflicts_tag);
     } else {
       launch(std::false_type{}, conflicts_tag);

@@ -270,6 +270,11 @@ get_target_property(CUDF_CUDA_DEFINITIONS cudf::cudf CUDF_CUDA_DEFINITIONS)
 if(BUILD_JNI)
   # Zstd
   find_package(zstd CONFIG REQUIRED)
+  if(TARGET zstd::libzstd_static)
+    set(_jni_zstd zstd::libzstd_static)
+  else()
+    set(_jni_zstd zstd::libzstd_shared)
+  endif()
 
   # cudfjni
   find_library(CUDFJNI_LIB "libcudfjni.a" REQUIRED NO_DEFAULT_PATH
@@ -478,7 +483,7 @@ target_link_libraries(
             cuco::cuco
             spdlog::spdlog_header_only
             ${ARROW_LIB}
-            zstd::libzstd_static
+            ${_jni_zstd}
   INTERFACE "$<COMPILE_ONLY:cudf_spark::cudf_spark_lib>"
 )
 if(HIDE_PRIVATE_CUDA_SYMBOLS)
@@ -494,16 +499,20 @@ if(HIDE_PRIVATE_CUDA_SYMBOLS)
   )
 endif()
 rapids_cuda_set_runtime(cudf_spark_jni USE_STATIC ON)
-# For backwards-compatibility with the cudf Java bindings and RAPIDS accelerated UDFs,
-# all of the code is built into libcudf.so that is statically linked to the CUDA runtime library.
-# libcudfjni.so is a stub library dynamically-linked to libcudf.so.
-set_target_properties(cudf_spark_jni PROPERTIES OUTPUT_NAME "cudf")
-
-
-add_library(cudfjnistub SHARED src/emptyfile.cpp)
-set_target_properties(cudfjnistub PROPERTIES OUTPUT_NAME "cudfjni")
-target_link_libraries(cudfjnistub -Wl,--no-as-needed $<TARGET_FILE:cudf_spark_jni> -Wl,--as-needed)
-add_dependencies(cudfjnistub cudf_spark_jni)
+get_target_property(_cudf_link_type cudf::cudf TYPE)
+if(_cudf_link_type STREQUAL "SHARED_LIBRARY")
+  # The loader opens libcudf.so before libcudfjni.so. A JNI library with the
+  # same SONAME as its shared cuDF dependency would resolve to itself.
+  set_target_properties(cudf_spark_jni PROPERTIES OUTPUT_NAME "cudfjni")
+  add_custom_target(cudfjnistub DEPENDS cudf_spark_jni)
+else()
+  # Static cuDF builds retain the combined library and compatibility stub.
+  set_target_properties(cudf_spark_jni PROPERTIES OUTPUT_NAME "cudf")
+  add_library(cudfjnistub SHARED src/emptyfile.cpp)
+  set_target_properties(cudfjnistub PROPERTIES OUTPUT_NAME "cudfjni")
+  target_link_libraries(cudfjnistub -Wl,--no-as-needed $<TARGET_FILE:cudf_spark_jni> -Wl,--as-needed)
+  add_dependencies(cudfjnistub cudf_spark_jni)
+endif()
 
 # Supply the matching cuDF Java classes and runtime dependencies to run the
 # actual JVM against these shared objects without requiring a Maven build.
@@ -523,9 +532,20 @@ if(CUDF_SPARK_JNI_BUILD_TESTS AND OPS_CUDF_JAVA_CLASSPATH)
   add_custom_target(OPS_PIPELINE_JNI ALL
     DEPENDS "${_ops_classes}/${_ops_package}/NativePipelineOpsSmoke.class")
   add_dependencies(OPS_PIPELINE_JNI cudfjnistub)
+  set(_ops_lib_dir "$<TARGET_FILE_DIR:cudf_spark_jni>")
+  if(_cudf_link_type STREQUAL "SHARED_LIBRARY")
+    set(_ops_lib_dir "${CMAKE_CURRENT_BINARY_DIR}/pipeline-libs")
+    add_custom_command(TARGET OPS_PIPELINE_JNI POST_BUILD
+      COMMAND "${CMAKE_COMMAND}" -E make_directory "${_ops_lib_dir}"
+      COMMAND "${CMAKE_COMMAND}" -E create_symlink "$<TARGET_FILE:cudf::cudf>"
+              "${_ops_lib_dir}/libcudf.so"
+      COMMAND "${CMAKE_COMMAND}" -E create_symlink "$<TARGET_FILE:cudf_spark_jni>"
+              "${_ops_lib_dir}/libcudfjni.so"
+      VERBATIM)
+  endif()
   add_test(NAME OPS_PIPELINE_JNI
     COMMAND "${Java_JAVA_EXECUTABLE}" -ea -Xcheck:jni
-            "-Dai.rapids.cudf.lib-native-dir=$<TARGET_FILE_DIR:cudf_spark_jni>"
+            "-Dai.rapids.cudf.lib-native-dir=${_ops_lib_dir}"
             -cp "${_ops_classes}:${OPS_CUDF_JAVA_CLASSPATH}"
             com.nvidia.spark.rapids.jni.NativePipelineOpsSmoke)
 endif()

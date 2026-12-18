@@ -234,6 +234,10 @@ set_source_files_properties(src/ops/parquet_sink.cpp PROPERTIES
 
 find_package(Protobuf CONFIG REQUIRED)
 protobuf_generate(LANGUAGE cpp APPEND_PATH OUT_VAR expression_proto PROTOS proto/extended_expression.proto)
+if(BUILD_TESTS)
+  # Tests include the private generated header directly.
+  add_custom_target(expression_proto_headers DEPENDS ${expression_proto})
+endif()
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS src/expr/eval.cuh)
 file(READ src/expr/eval.cuh DEVICE_SOURCE)
 configure_file(src/expr/source.hpp.in source.hpp @ONLY)

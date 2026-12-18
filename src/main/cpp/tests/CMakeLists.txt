@@ -94,6 +94,9 @@ if(NOT TARGET cudf_spark_jni)
   return()
 endif()
 
+ConfigureTest(HISTOGRAM
+    histogram.cpp)
+
 ConfigureTest(CAST_STRING
     cast_string.cpp)
 

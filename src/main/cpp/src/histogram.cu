@@ -28,7 +28,6 @@
 #include <cudf/detail/valid_if.cuh>
 #include <cudf/lists/list_device_view.cuh>
 #include <cudf/null_mask.hpp>
-#include <cudf/reduction/detail/histogram.hpp>
 #include <cudf/sorting.hpp>
 #include <cudf/structs/structs_column_view.hpp>
 #include <cudf/table/table_view.hpp>
@@ -342,16 +341,18 @@ std::unique_ptr<cudf::column> create_histogram_if_valid(cudf::column_view const&
               "The input values and frequencies must have the same size.",
               std::invalid_argument);
 
-  if (values.size() == 0) {
-    if (output_as_lists) {
-      return cudf::make_lists_column(0,
-                                     cudf::make_empty_column(cudf::type_to_id<cudf::size_type>()),
-                                     cudf::reduction::detail::make_empty_histogram_like(values),
-                                     0,
-                                     cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
-    } else {
-      return cudf::reduction::detail::make_empty_histogram_like(values);
-    }
+  if (values.is_empty()) {
+    std::vector<std::unique_ptr<cudf::column>> children;
+    children.push_back(cudf::empty_like(values));
+    children.push_back(cudf::empty_like(frequencies));
+    auto empty = cudf::make_structs_column(
+      0, std::move(children), 0, cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED), stream, mr);
+    if (!output_as_lists) { return empty; }
+    return cudf::make_lists_column(0,
+                                   cudf::make_empty_column(cudf::type_to_id<cudf::size_type>()),
+                                   std::move(empty),
+                                   0,
+                                   cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
   }
 
   auto const default_mr = cudf::get_current_device_resource_ref();

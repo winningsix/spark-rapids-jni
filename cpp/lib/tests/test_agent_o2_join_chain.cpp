@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+#include <cudf/copying.hpp>
 #include <cudf/join/hash_join.hpp>
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/pinned_memory.hpp>
@@ -287,10 +288,20 @@ std::unique_ptr<cudf::table> eager(BatchView const& fact, std::span<JoinStep con
     auto right = step.build.columns()[step.build_key].flat_view();
     cudf::hash_join index(cudf::table_view{{right}}, cudf::null_equality::UNEQUAL);
     auto [a, b] = index.inner_join(cudf::table_view{{left}});
-    JoinChainExecutor::RowMaps maps;
-    maps.push_back(std::move(*a));
-    maps.push_back(std::move(*b));
-    result = JoinChainExecutor{}.materialize(current, {&step, 1}, maps);
+    // Keep the baseline independent of the executor and borrow either cuDF
+    // row-map storage type without adding a device copy to the measurement.
+    std::vector<std::unique_ptr<cudf::column>> columns;
+    auto append = [&](BatchView const& batch, auto const& map) {
+      std::vector<cudf::column_view> views;
+      for (auto const& column : batch.columns()) views.push_back(column.flat_view());
+      auto gathered = cudf::gather(
+        cudf::table_view{views}, cudf::column_view{cudf::device_span<Row const>{map.data(), map.size()}},
+        cudf::out_of_bounds_policy::DONT_CHECK);
+      for (auto& column : gathered->release()) columns.push_back(std::move(column));
+    };
+    append(current, *a);
+    append(step.build, *b);
+    result = std::make_unique<cudf::table>(std::move(columns));
     std::vector<ColumnHandle> next;
     LogicalType type;
     type.kind = LogicalKind::INT32;

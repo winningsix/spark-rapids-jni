@@ -15,6 +15,7 @@
 #include <cudf_spark/ops/parquet_io.hpp>
 #include <cudf/column/column_factories.hpp>
 #include <cudf/io/parquet.hpp>
+#include <cudf/version_config.hpp>
 #include <cudf/null_mask.hpp>
 #include <cudf/strings/strings_column_view.hpp>
 #include <cudf/utilities/error.hpp>
@@ -76,7 +77,13 @@ struct ParquetIO : testing::Test {
         n, null_row < 0 ? cudf::mask_state::UNALLOCATED : cudf::mask_state::ALL_VALID, ctx.stream,
         ctx.mr);
     if (null_row >= 0) cudf::set_null_mask(mask.data(), null_row, null_row + 1, false, ctx.stream);
+#if CUDF_VERSION_LT(27, 2, 0)
     rmm::device_buffer data(text.data(), text.size(), ctx.stream, ctx.mr);
+#else
+    cuda::device_buffer<char> data(ctx.stream, ctx.mr, text.size(), cuda::no_init);
+    CUDF_CUDA_TRY(cudaMemcpyAsync(data.data(), text.data(), text.size(), cudaMemcpyHostToDevice,
+                                  ctx.stream.get()));
+#endif
     auto col = cudf::make_strings_column(n, numbers(offsets), std::move(data), null_row >= 0,
                                          std::move(mask));
     return ColumnHandle::from_owned_column({Kind::STRING}, std::move(col));

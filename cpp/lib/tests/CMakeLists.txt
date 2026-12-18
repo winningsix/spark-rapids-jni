@@ -60,7 +60,7 @@ ConfigureNativeTest(UTILITIES utilities.cpp)
 ConfigureNativeTest(DATA_ARROW PUBLIC_HEADERS_ONLY data_arrow.cpp)
 ConfigureNativeTest(EXPRESSIONS engine.cpp)
 ConfigureNativeTest(SCALARS PUBLIC_HEADERS_ONLY scalars.cpp)
-add_dependencies(EXPRESSIONS cudf_spark_lib)
+add_dependencies(EXPRESSIONS expression_proto_headers)
 target_include_directories(EXPRESSIONS PRIVATE "${CUDF_SPARK_LIB_BINARY_DIR}")
 target_link_libraries(EXPRESSIONS PRIVATE protobuf::libprotobuf-lite)
 
