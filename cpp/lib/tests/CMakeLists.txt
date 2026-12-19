@@ -129,3 +129,7 @@ if(CUDF_SPARK_LIB_INSTALL)
       -P "${CMAKE_CURRENT_SOURCE_DIR}/run_consumer_smoke_test.cmake"
   )
 endif()
+
+add_executable(STREAM_DMA stream_dma.cpp)
+target_link_libraries(STREAM_DMA PRIVATE cudf_spark::cudf_spark_lib CUDA::cudart_static)
+add_test(NAME STREAM_DMA COMMAND STREAM_DMA)

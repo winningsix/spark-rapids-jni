@@ -182,6 +182,7 @@ endif()
 add_library(
   cudf_spark_lib ${_cudf_spark_lib_type}
   src/arithmetic/arithmetic.cu
+  src/runtime/stream_dma.cu
   src/cast/cast.cu
   src/conditionals/column_handle.cpp
   src/conditionals/conditionals.cu
@@ -272,6 +273,7 @@ target_sources(
            "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/data/column_handle.hpp"
            "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/data/batch_view.hpp"
            "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/runtime/exec_context.hpp"
+           "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/runtime/stream_dma.hpp"
            "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/interop/arrow_device.hpp"
            "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/expr/engine.hpp"
            "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/expr/scalars.hpp"

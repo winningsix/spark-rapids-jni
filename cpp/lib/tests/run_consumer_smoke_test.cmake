@@ -43,6 +43,7 @@ set(_expected_headers
   data/batch_view.hpp
   data/column_handle.hpp
   runtime/exec_context.hpp
+  runtime/stream_dma.hpp
   interop/arrow_device.hpp
   expr/engine.hpp
   expr/scalars.hpp
