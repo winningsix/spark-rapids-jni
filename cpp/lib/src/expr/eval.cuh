@@ -24,7 +24,9 @@ enum Op {
   Not,
   Negate,
   Abs,
-  BitNot
+  BitNot,
+  LogicalAnd,
+  LogicalOr
 };
 enum Type { Bool, I8, I16, I32, I64, F32, F64, Text };
 enum Mode { Legacy, Ansi, Try };
@@ -162,6 +164,14 @@ __device__ __forceinline__ Value step(ExprIR const& n, Value const* v, Launch co
   if (n.op == IsNull) return {!a.valid, true, false};
   if (n.op == IsNan) return {a.valid && isnan(as_double(a.x, n.source)), true, false};
   Value b = n.kind == Binary ? v[n.b] : Value{0, true, false};
+  if (n.op == LogicalAnd || n.op == LogicalOr) {
+    // Errors are values until emit(). A decisive left operand suppresses
+    // right-side errors. A null left operand still needs the right operand.
+    bool decisive = n.op == LogicalOr;
+    if (a.valid && bool(a.x) == decisive) return a;
+    if (b.error || a.valid || (b.valid && bool(b.x) == decisive)) return b;
+    return {};
+  }
   if (b.error) return b;
   if (!a.valid || !b.valid) return {};
   if (n.kind == Cast) {

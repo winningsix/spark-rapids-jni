@@ -38,6 +38,8 @@ constexpr Function SparkFunctionRegistry[] = {{"add", Add, 2},
                                               {"is_null", IsNull, 1},
                                               {"is_nan", IsNan, 1},
                                               {"not", Not, 1},
+                                              {"and", LogicalAnd, 2},
+                                              {"or", LogicalOr, 2},
                                               {"negate", Negate, 1},
                                               {"abs", Abs, 1},
                                               {"like", Like, 2},
@@ -138,6 +140,33 @@ struct Builder {
         t = F64;
         x = std::bit_cast<long long>(l.fp64());
         break;
+      case wire::Literal::kDate:
+        t = Date;
+        x = l.date();
+        break;
+      case wire::Literal::kDecimal: {
+        // Literal immediates are signed 64-bit. A wider declared precision
+        // is fine if the 16-byte little-endian value is sign-extended.
+        auto const& d = l.decimal();
+        require(d.value().size() == 16);
+        uint64_t bits = 0;
+        for (int i = 0; i < 8; ++i)
+          bits |= uint64_t(uint8_t(d.value()[i])) << (8 * i);
+        x = std::bit_cast<long long>(bits);
+        for (int i = 8; i < 16; ++i)
+          require(uint8_t(d.value()[i]) == (x < 0 ? 255 : 0));
+        wire::Type declared;
+        declared.mutable_decimal()->set_precision(d.precision());
+        declared.mutable_decimal()->set_scale(d.scale());
+        t = type(declared);
+        if (d.precision() <= 18) {
+          long long limit = 1;
+          for (int i = 0; i < d.precision(); ++i)
+            limit *= 10;
+          require(x > -limit && x < limit);
+        }
+        break;
+      }
       case wire::Literal::kNullValue:
         t = type(l.null_value());
         require(t != Text);
@@ -235,12 +264,15 @@ struct Builder {
       return intern({Json, None, Text, t, m, 0, a, int(idx), 0, 0}, zone);
     }
     int b = func->arity == 2 ? lower(f.arguments(1).value()) : 0;
-    require(t != Text && (func->arity == 1 || t == kind(b)));
-    require(t < Text || t > TimestampTZ);
+    bool comparison = op == Equal || op == Greater || op == Less;
+    bool same_scale = comparison && t > TimestampTZ && kind(b) > TimestampTZ &&
+                      (t & 255) == (kind(b) & 255);
+    require(t != Text && (func->arity == 1 || t == kind(b) || same_scale));
+    require(t < Text || t > TimestampTZ || (t == Date && (comparison || op == IsNull)));
     if (t > TimestampTZ)
       require(op == Add || op == Sub || op == Equal || op == Greater || op == Less ||
               op == IsNull || op == Abs || op == Negate);
-    if (op == Not)
+    if (op == Not || op == LogicalAnd || op == LogicalOr)
       require(t == Bool);
     else if (op == IsNan)
       require(t == F32 || t == F64);
@@ -354,7 +386,8 @@ struct Builder {
       if (result.projections)
         require(n.kind == Input || n.kind == Json || n.op >= Like);
       else
-        require(n.kind != Json && n.op < Like && (n.type < Text || n.type > TimestampTZ));
+        require(n.kind != Json && n.op < Like &&
+                (n.type < Text || n.type == Date || n.type > TimestampTZ));
     }
     return std::move(result);
   }

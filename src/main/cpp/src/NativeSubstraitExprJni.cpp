@@ -9,6 +9,10 @@
 
 #include <cudf/stream_compaction.hpp>
 
+#include <cuda.h>
+
+#include <list>
+
 namespace {
 using namespace cudf_spark;
 using expr::CompiledExpression;
@@ -16,6 +20,38 @@ using expr::CompiledExpression;
 std::string_view bytes(cudf::jni::native_jbyteArray const& data)
 {
   return {reinterpret_cast<char const*>(data.data()), static_cast<size_t>(data.size())};
+}
+
+// Repeated partitions often run on the same executor thread. Retain a small
+// number of immutable programs to avoid reloading and unloading their cubins.
+// Never cache input views, output buffers or the task's memory resource.
+CompiledExpression compile_plan(std::string_view data, expr::Options const& options)
+{
+  struct Entry {
+    unsigned long long context;
+    std::string bytes;
+    CompiledExpression plan;
+  };
+  constexpr size_t max_entries = 4;
+  constexpr size_t max_bytes   = 64 * 1024;
+  thread_local std::list<Entry> cache;
+  CUcontext current{};
+  unsigned long long id{};
+  if (data.size() > max_bytes || options.cache_directory.empty() ||
+      cuCtxGetCurrent(&current) != CUDA_SUCCESS || !current ||
+      cuCtxGetId(current, &id) != CUDA_SUCCESS) {
+    return expr::compile(data, options);
+  }
+  for (auto it = cache.begin(); it != cache.end(); ++it) {
+    if (it->context == id && it->bytes == data) {
+      cache.splice(cache.begin(), cache, it);
+      return cache.front().plan;
+    }
+  }
+  auto compiled = expr::compile(data, options);
+  cache.push_front({id, std::string(data), compiled});
+  if (cache.size() > max_entries) cache.pop_back();
+  return compiled;
 }
 }  // namespace
 
@@ -39,7 +75,7 @@ JNIEXPORT jlong JNICALL Java_com_nvidia_spark_rapids_jni_NativeSubstraitExpr_cre
     expr::Options options;
     std::string const path = cudf::jni::native_jstring(env, directory);
     options.cache_directory = path;
-    auto compiled = expr::compile(bytes(cudf::jni::native_jbyteArray(env, data)), options);
+    auto compiled = compile_plan(bytes(cudf::jni::native_jbyteArray(env, data)), options);
     return cudf::jni::ptr_as_jlong(new CompiledExpression(std::move(compiled)));
   }
   JNI_CATCH(env, 0);
@@ -70,7 +106,8 @@ JNIEXPORT jlongArray JNICALL Java_com_nvidia_spark_rapids_jni_NativeSubstraitExp
     }
     ExecContext ctx;
     cudf::table_view input(columns);
-    auto output = expr::execute_table(*reinterpret_cast<CompiledExpression const*>(handle), input, ctx);
+    auto const& plan = *reinterpret_cast<CompiledExpression const*>(handle);
+    auto output      = expr::execute_table(plan, input, ctx);
     if (filter) {
       CUDF_EXPECTS(output->num_columns() == 1, "Expected one predicate");
       output = cudf::apply_retention_mask(input, output->view().column(0), ctx.stream, ctx.mr);

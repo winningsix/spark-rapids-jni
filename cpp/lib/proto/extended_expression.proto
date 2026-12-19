@@ -52,6 +52,11 @@ message Expression {
   }
 }
 message Literal {
+  message DecimalValue {
+    bytes value = 1;
+    int32 precision = 2;
+    int32 scale = 3;
+  }
   oneof value {
     bool boolean = 1;
     int32 i8 = 2;
@@ -61,6 +66,8 @@ message Literal {
     float fp32 = 10;
     double fp64 = 11;
     string text = 12;
+    int32 date = 16;
+    DecimalValue decimal = 24;
     Type null_value = 29;
   }
 }
