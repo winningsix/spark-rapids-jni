@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2020-2025, NVIDIA CORPORATION.
+ * Copyright (c) 2020-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -31,6 +31,8 @@ import ai.rapids.cudf.RmmTrackingResourceAdaptor;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
@@ -998,14 +1000,18 @@ public class RmmSparkTest {
     }
   }
 
-  @Test
-  public void testBasicBUFN() throws ExecutionException, InterruptedException, TimeoutException {
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  public void testBasicBUFN(boolean producerFirst) throws ExecutionException, InterruptedException, TimeoutException {
     // 10 MiB
     setupRmmForTestingWithLimits(10 * 1024 * 1024);
-    // Task priority is assigned in FIFO order, we want task 2 to have the highest priority
+    // Task two should win even if task three registered first as its upstream producer.
     TaskThread taskTwo = new TaskThread("TEST THREAD TWO", getNextTid());
-    taskTwo.initialize();
     TaskThread taskThree = new TaskThread("TEST THREAD ONE", getNextTid());
+    if (producerFirst) {
+      TaskPriority.registerTaskTopologyDepth(taskThree.getTaskId(), 1);
+    }
+    taskTwo.initialize();
     taskThree.initialize();
     try {
       long tThreeId = taskThree.getThreadId();

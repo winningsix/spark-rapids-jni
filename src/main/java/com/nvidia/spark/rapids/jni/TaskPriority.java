@@ -1,6 +1,6 @@
 /*
  *
- *  Copyright (c) 2025, NVIDIA CORPORATION.
+ *  Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
  *  you may not use this file except in compliance with the License.
@@ -21,16 +21,26 @@ package com.nvidia.spark.rapids.jni;
 import ai.rapids.cudf.NativeDepsLoader;
 
 /**
- * Get the priority for any task. If the priority for one task is larger than the priority for another task,
- * then it means that the task first task (larger number) should get access to resources before the task with
- * the lower priority value.
+ * Thread-safe task priorities shared with SparkResourceAdaptor. Larger values get resources
+ * first. The first lookup or registration assigns the FIFO position. Task ID -1 always gets
+ * {@link Long#MAX_VALUE}.
  */
 public class TaskPriority {
   static {
     NativeDepsLoader.loadNativeDeps();
   }
 
+  /** Get the current priority, using depth zero if no depth has been registered. */
   public static native long getTaskPriority(long taskAttemptId);
 
+  /**
+   * Set the number of stages upstream of the terminal consumer and return the new priority.
+   * Use zero for the consumer and for blocking stages. Depth is clamped to [0, 4095].
+   * Shallower tasks outrank deeper tasks; updates preserve FIFO order within a depth.
+   * Register before scheduling, since previously returned values do not change.
+   */
+  public static native long registerTaskTopologyDepth(long taskAttemptId, int upstreamDepth);
+
+  /** Forget both the FIFO position and depth when the task finishes. */
   public static native void taskDone(long taskAttemptId);
 }
