@@ -59,6 +59,24 @@ int main() {
     check(cudaStreamSynchronize(stream));
     require(std::equal(host, host + 256, host + 256));
   }
+  // Exercise both a full group and a remainder of one in the small-copy path.
+  void *pieces[90];
+  void const *sources[90];
+  std::size_t lengths[90];
+  for (int i = 0; i < 90; ++i) {
+    pieces[i] = device + 2 * i;
+    sources[i] = host + 2 * i;
+    lengths[i] = 2;
+  }
+  for (int n : {9, 90}) {
+    check(cudaMemsetAsync(device, 0, 256, stream));
+    check(batch_memcpy_async(pieces, sources, lengths, n,
+                             cudaMemcpyHostToDevice, 16384, stream));
+    check(cudaMemcpyAsync(host + 256, device, 2 * n, cudaMemcpyDeviceToHost,
+                          stream));
+    check(cudaStreamSynchronize(stream));
+    require(std::equal(host, host + 2 * n, host + 256));
+  }
   check(cudaFree(device));
   check(cudaFreeHost(host));
 }

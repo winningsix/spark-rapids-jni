@@ -26,7 +26,7 @@ private:
   cudaStream_t normal_{};
 };
 
-/// Whether the linked runtime implementation will submit a single CUDA batch.
+/// Whether the linked runtime implementation will use the CUDA batch API.
 bool uses_batch_memcpy(cudaMemcpyKind direction, std::size_t count,
                        std::size_t num_rows) noexcept;
 

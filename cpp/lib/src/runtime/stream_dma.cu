@@ -2,6 +2,7 @@
  * Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
+#include <algorithm>
 #include <cudf_spark/runtime/stream_dma.hpp>
 #include <stdexcept>
 
@@ -55,6 +56,25 @@ cudaError_t batch_memcpy_async(void *const *dsts, void const *const *srcs,
     cudaMemcpyAttributes attr{};
     attr.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
     std::size_t first = 0;
+    // On CUDA 13.0, concurrent large lists of exclusively small H2D
+    // transfers can fail at stream synchronization. Bound those submissions
+    // and leave at least two segments for the last batch.
+    constexpr std::size_t limit = 8;
+    if (direction == cudaMemcpyHostToDevice && count > limit &&
+        *std::max_element(sizes, sizes + count) <= 16384) {
+      while (count > limit) {
+        auto const n = count == limit + 1 ? limit - 1 : limit;
+        auto status = cudaMemcpyBatchAsync(dsts, srcs, sizes, n, &attr, &first,
+                                           1, stream);
+        if (status != cudaSuccess) {
+          return status;
+        }
+        count -= n;
+        srcs += n;
+        dsts += n;
+        sizes += n;
+      }
+    }
     return cudaMemcpyBatchAsync(dsts, srcs, sizes, count, &attr, &first, 1,
                                 stream);
   }
