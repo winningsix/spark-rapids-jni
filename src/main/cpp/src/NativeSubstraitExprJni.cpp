@@ -7,8 +7,6 @@
 
 #include <cudf_spark/expr/engine.hpp>
 
-#include <cudf/stream_compaction.hpp>
-
 #include <cuda.h>
 
 #include <list>
@@ -107,11 +105,7 @@ JNIEXPORT jlongArray JNICALL Java_com_nvidia_spark_rapids_jni_NativeSubstraitExp
     ExecContext ctx;
     cudf::table_view input(columns);
     auto const& plan = *reinterpret_cast<CompiledExpression const*>(handle);
-    auto output      = expr::execute_table(plan, input, ctx);
-    if (filter) {
-      CUDF_EXPECTS(output->num_columns() == 1, "Expected one predicate");
-      output = cudf::apply_retention_mask(input, output->view().column(0), ctx.stream, ctx.mr);
-    }
+    auto output      = expr::execute_table(plan, input, ctx, filter);
     return cudf::jni::convert_table_for_return(env, output);
   }
   CATCH_EXCEPTION_WITH_ROW_INDEX(env, nullptr);

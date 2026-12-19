@@ -32,7 +32,8 @@ struct CompiledExpression {
 // Borrow flat columns in base-schema order and transfer ownership of the results.
 [[nodiscard]] std::unique_ptr<cudf::table> execute_table(CompiledExpression const&,
                                                          cudf::table_view,
-                                                         ExecContext&);
+                                                         ExecContext&,
+                                                         bool filter = false);
 // Selection and active bits refer to physical rows. Inactive outputs are null.
 // An ANSI failure reports the smallest participating physical row index.
 [[nodiscard]] BatchView execute(CompiledExpression const&,

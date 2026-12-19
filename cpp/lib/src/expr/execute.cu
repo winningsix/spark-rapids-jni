@@ -7,6 +7,7 @@
 
 #include <cudf/column/column_factories.hpp>
 #include <cudf/null_mask.hpp>
+#include <cudf/stream_compaction.hpp>
 
 #include <rmm/device_uvector.hpp>
 
@@ -218,9 +219,35 @@ BatchView execute(CompiledExpression const& compiled,
   return {l.rows, std::move(out)};
 }
 
+namespace {
+// Spark inserts IS NOT NULL predicates before joins. A conjunction of these
+// can use the existing validity masks without materializing a boolean column.
+std::vector<cudf::size_type> required_fields(Plan const& plan)
+{
+  std::vector<cudf::size_type> keys;
+  bool needed[max_nodes]{};
+  needed[plan.roots[0]] = true;
+  for (int i = plan.count - 1; i >= 0; --i) {
+    if (!needed[i]) continue;
+    auto const& n = plan.nodes[i];
+    if (n.op == LogicalAnd) {
+      needed[n.a] = needed[n.b] = true;
+    } else if (n.op == Not && plan.nodes[n.a].op == IsNull) {
+      auto const& field = plan.nodes[plan.nodes[n.a].a];
+      if (field.kind != Input) return {};
+      keys.push_back(field.a);
+    } else {
+      return {};
+    }
+  }
+  return keys;
+}
+}  // namespace
+
 std::unique_ptr<cudf::table> execute_table(CompiledExpression const& compiled,
                                           cudf::table_view input,
-                                          ExecContext& ctx)
+                                          ExecContext& ctx,
+                                          bool filter)
 {
   CUDF_EXPECTS(compiled.program, "Missing expression program");
   auto const& fields = compiled.program->fields;
@@ -231,7 +258,17 @@ std::unique_ptr<cudf::table> execute_table(CompiledExpression const& compiled,
     CUDF_EXPECTS(view.type() == type.to_physical_cudf_type(), "Input storage type mismatch");
     columns.push_back(ColumnHandle::from_flat(std::move(type), view));
   }
+  auto const& plan = compiled.program->plan;
+  if (filter) {
+    CUDF_EXPECTS(plan.outputs == 1 && plan.nodes[plan.roots[0]].type == Bool,
+                 "Expected one boolean predicate");
+    auto keys = required_fields(plan);
+    if (!keys.empty()) return cudf::drop_nulls(input, keys, ctx.stream, ctx.mr);
+  }
   auto output = execute(compiled, BatchView{input.num_rows(), std::move(columns)}, ctx);
+  if (filter) {
+    return cudf::apply_retention_mask(input, output.columns()[0].flat_view(), ctx.stream, ctx.mr);
+  }
   std::vector<std::unique_ptr<cudf::column>> results;
   for (auto const& column : output.columns()) {
     // Both evaluators return from_owned_column handles. Repeated projection roots
