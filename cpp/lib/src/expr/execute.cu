@@ -217,4 +217,34 @@ BatchView execute(CompiledExpression const& compiled,
   }
   return {l.rows, std::move(out)};
 }
+
+std::unique_ptr<cudf::table> execute_table(CompiledExpression const& compiled,
+                                          cudf::table_view input,
+                                          ExecContext& ctx)
+{
+  CUDF_EXPECTS(compiled.program, "Missing expression program");
+  auto const& fields = compiled.program->fields;
+  CUDF_EXPECTS(fields.size() == size_t(input.num_columns()), "Input column count mismatch");
+  std::vector<ColumnHandle> columns;
+  for (auto const& view : input) {
+    auto type = logical(fields[columns.size()]);
+    CUDF_EXPECTS(view.type() == type.to_physical_cudf_type(), "Input storage type mismatch");
+    columns.push_back(ColumnHandle::from_flat(std::move(type), view));
+  }
+  auto output = execute(compiled, BatchView{input.num_rows(), std::move(columns)}, ctx);
+  std::vector<std::unique_ptr<cudf::column>> results;
+  for (auto const& column : output.columns()) {
+    // Both evaluators return from_owned_column handles. Repeated projection roots
+    // may share an owner, whereas each table column needs independent ownership.
+    auto const& owner = column.lifetime_owner();
+    CUDF_EXPECTS(owner && column.encoding() == ColumnEncoding::FLAT, "Expected owned result");
+    if (owner.use_count() == 1) {
+      results.push_back(std::make_unique<cudf::column>(
+        std::move(*static_cast<cudf::column*>(owner.get()))));
+    } else {
+      results.push_back(std::make_unique<cudf::column>(column.flat_view(), ctx.stream, ctx.mr));
+    }
+  }
+  return std::make_unique<cudf::table>(std::move(results));
+}
 }  // namespace cudf_spark::expr

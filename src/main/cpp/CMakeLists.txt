@@ -349,6 +349,7 @@ add_library(
   src/NativeFileSourceJni.cpp
   src/NativeParquetJni.cpp
   src/NativePipelineOpsJni.cpp
+  src/NativeSubstraitExprJni.cpp
   src/NumberConverterJni.cpp
   src/PageablePoolJni.cpp
   src/ParseURIJni.cpp
@@ -522,6 +523,9 @@ if(CUDF_SPARK_JNI_BUILD_TESTS AND OPS_CUDF_JAVA_CLASSPATH)
   set(_ops_classes "${CMAKE_CURRENT_BINARY_DIR}/pipeline-classes")
   set(_ops_package "com/nvidia/spark/rapids/jni")
   set(_ops_sources
+    "${CMAKE_CURRENT_SOURCE_DIR}/../java/${_ops_package}/NativeSubstraitExpr.java"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../java/${_ops_package}/ExceptionWithRowIndex.java"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../test/java/${_ops_package}/NativeSubstraitExprSmoke.java"
     "${CMAKE_CURRENT_SOURCE_DIR}/../java/${_ops_package}/NativePipelineOps.java"
     "${CMAKE_CURRENT_SOURCE_DIR}/../../test/java/${_ops_package}/NativePipelineOpsSmoke.java")
   add_custom_command(OUTPUT "${_ops_classes}/${_ops_package}/NativePipelineOpsSmoke.class"
@@ -543,6 +547,11 @@ if(CUDF_SPARK_JNI_BUILD_TESTS AND OPS_CUDF_JAVA_CLASSPATH)
               "${_ops_lib_dir}/libcudfjni.so"
       VERBATIM)
   endif()
+  add_test(NAME SUBSTRAIT_EXPR_JNI
+    COMMAND "${Java_JAVA_EXECUTABLE}" -ea -Xcheck:jni
+            "-Dai.rapids.cudf.lib-native-dir=${_ops_lib_dir}"
+            -cp "${_ops_classes}:${OPS_CUDF_JAVA_CLASSPATH}"
+            com.nvidia.spark.rapids.jni.NativeSubstraitExprSmoke)
   add_test(NAME OPS_PIPELINE_JNI
     COMMAND "${Java_JAVA_EXECUTABLE}" -ea -Xcheck:jni
             "-Dai.rapids.cudf.lib-native-dir=${_ops_lib_dir}"

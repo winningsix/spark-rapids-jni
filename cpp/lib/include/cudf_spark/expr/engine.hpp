@@ -7,6 +7,8 @@
 
 #include <cudf_spark/data/batch_view.hpp>
 
+#include <cudf/table/table.hpp>
+
 #include <filesystem>
 #include <string_view>
 
@@ -27,6 +29,10 @@ struct CompiledExpression {
 [[nodiscard]] bool check_supported(std::string_view extended_expression);
 [[nodiscard]] CompiledExpression compile(std::string_view extended_expression,
                                          Options options = {});
+// Borrow flat columns in base-schema order and transfer ownership of the results.
+[[nodiscard]] std::unique_ptr<cudf::table> execute_table(CompiledExpression const&,
+                                                         cudf::table_view,
+                                                         ExecContext&);
 // Selection and active bits refer to physical rows. Inactive outputs are null.
 // An ANSI failure reports the smallest participating physical row index.
 [[nodiscard]] BatchView execute(CompiledExpression const&,
