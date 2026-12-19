@@ -70,9 +70,13 @@ JNIEXPORT jlong JNICALL Java_com_nvidia_spark_rapids_jni_NativeSubstraitExpr_cre
   JNI_TRY
   {
     cudf::jni::auto_set_device(env);
-    expr::Options options;
-    std::string const path = cudf::jni::native_jstring(env, directory);
-    options.cache_directory = path;
+    // Cache.DIRECTORY is final for the lifetime of this JVM's JNI library.
+    // Retain the decoded path only, never the JNI local reference.
+    static auto const options = [env, directory] {
+      expr::Options opts;
+      opts.cache_directory = std::string(cudf::jni::native_jstring(env, directory));
+      return opts;
+    }();
     auto compiled = compile_plan(bytes(cudf::jni::native_jbyteArray(env, data)), options);
     return cudf::jni::ptr_as_jlong(new CompiledExpression(std::move(compiled)));
   }
@@ -98,14 +102,17 @@ JNIEXPORT jlongArray JNICALL Java_com_nvidia_spark_rapids_jni_NativeSubstraitExp
     CUDF_EXPECTS(handle, "Missing expression handle");
     cudf::jni::native_jlongArray inputs(env, views);
     std::vector<cudf::column_view> columns;
+    columns.reserve(inputs.size());
     for (auto ptr : inputs) {
       CUDF_EXPECTS(ptr, "Closed input column");
       columns.push_back(*reinterpret_cast<cudf::column_view const*>(ptr));
     }
+    // The handles are read-only. Release the array before submitting GPU work.
+    inputs.cancel();
     ExecContext ctx;
     cudf::table_view input(columns);
     auto const& plan = *reinterpret_cast<CompiledExpression const*>(handle);
-    auto output      = expr::execute_table(plan, input, ctx, filter);
+    auto output      = expr::execute_table(plan, std::move(input), ctx, filter);
     return cudf::jni::convert_table_for_return(env, output);
   }
   CATCH_EXCEPTION_WITH_ROW_INDEX(env, nullptr);
