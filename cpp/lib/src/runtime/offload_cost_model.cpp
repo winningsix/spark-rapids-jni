@@ -311,13 +311,13 @@ uint64_t OffloadCostModel::sample_count(OperatorKind kind) const noexcept
 FpmTelemetrySnapshot OffloadCostModel::snapshot() const noexcept
 {
   std::scoped_lock<std::mutex> lock{mutex_};
-  FpmTelemetrySnapshot snap{};
-  snap.total_samples = total_samples_;
+  FpmTelemetrySnapshot telemetry{};
+  telemetry.total_samples = total_samples_;
   for (std::size_t idx = 0; idx < kNumOperatorKinds; ++idx) {
-    snap.throughput_multipliers[idx] = std::exp(fpm_states_[idx].log_factor);
-    snap.operator_sample_counts[idx] = fpm_states_[idx].samples;
+    telemetry.throughput_multipliers[idx] = std::exp(fpm_states_[idx].log_factor);
+    telemetry.operator_sample_counts[idx] = fpm_states_[idx].samples;
   }
-  return snap;
+  return telemetry;
 }
 
 }  // namespace cudf_spark
