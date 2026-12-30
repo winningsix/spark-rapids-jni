@@ -9,8 +9,8 @@
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda/stream>
-#include <rmm/resource_ref.hpp>
 
 #include <cstddef>
 #include <cstdint>
@@ -42,7 +42,7 @@ struct ExecTelemetry {
 
 struct ExecContext {
   cuda::stream_ref stream{cudf::get_default_stream()};
-  rmm::device_async_resource_ref mr{cudf::get_current_device_resource_ref()};
+  cuda::mr::device_resource_ref mr{cudf::get_current_device_resource_ref()};
   MemoryReservationHook* reservation_hook{nullptr};
   ExecTelemetry* telemetry{nullptr};
   EvalMode default_eval_mode{EvalMode::LEGACY};

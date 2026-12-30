@@ -346,6 +346,7 @@ add_library(
   src/MapZipWithUtilsJNI.cpp
   src/MemoryUtilsJni.cpp
   src/JoinPrimitivesJni.cpp
+  src/NativeElasticRuntimeJni.cpp
   src/NativeFileSourceJni.cpp
   src/NativeParquetJni.cpp
   src/NativePipelineOpsJni.cpp
@@ -527,7 +528,9 @@ if(CUDF_SPARK_JNI_BUILD_TESTS AND OPS_CUDF_JAVA_CLASSPATH)
     "${CMAKE_CURRENT_SOURCE_DIR}/../java/${_ops_package}/ExceptionWithRowIndex.java"
     "${CMAKE_CURRENT_SOURCE_DIR}/../../test/java/${_ops_package}/NativeSubstraitExprSmoke.java"
     "${CMAKE_CURRENT_SOURCE_DIR}/../java/${_ops_package}/NativePipelineOps.java"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../../test/java/${_ops_package}/NativePipelineOpsSmoke.java")
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../test/java/${_ops_package}/NativePipelineOpsSmoke.java"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../java/${_ops_package}/NativeElasticRuntime.java"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../test/java/${_ops_package}/NativeElasticRuntimeSmoke.java")
   add_custom_command(OUTPUT "${_ops_classes}/${_ops_package}/NativePipelineOpsSmoke.class"
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${_ops_classes}"
     COMMAND "${Java_JAVAC_EXECUTABLE}" -cp "${OPS_CUDF_JAVA_CLASSPATH}"
@@ -557,6 +560,11 @@ if(CUDF_SPARK_JNI_BUILD_TESTS AND OPS_CUDF_JAVA_CLASSPATH)
             "-Dai.rapids.cudf.lib-native-dir=${_ops_lib_dir}"
             -cp "${_ops_classes}:${OPS_CUDF_JAVA_CLASSPATH}"
             com.nvidia.spark.rapids.jni.NativePipelineOpsSmoke)
+  add_test(NAME ELASTIC_RUNTIME_JNI
+    COMMAND "${Java_JAVA_EXECUTABLE}" -ea -Xcheck:jni
+            "-Dai.rapids.cudf.lib-native-dir=${_ops_lib_dir}"
+            -cp "${_ops_classes}:${OPS_CUDF_JAVA_CLASSPATH}"
+            com.nvidia.spark.rapids.jni.NativeElasticRuntimeSmoke)
 endif()
 
 # ##################################################################################################

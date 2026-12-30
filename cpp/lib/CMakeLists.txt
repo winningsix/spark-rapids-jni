@@ -182,6 +182,9 @@ endif()
 add_library(
   cudf_spark_lib ${_cudf_spark_lib_type}
   src/arithmetic/arithmetic.cu
+  src/runtime/device_calibrator.cu
+  src/runtime/elastic_lifecycle.cpp
+  src/runtime/offload_cost_model.cpp
   src/runtime/stream_dma.cu
   src/cast/cast.cu
   src/conditionals/column_handle.cpp
@@ -246,7 +249,7 @@ target_sources(cudf_spark_lib PRIVATE ${expression_proto} src/expr/engine.cpp sr
                                       src/expr/execute.cu src/expr/json.cu)
 target_include_directories(cudf_spark_lib PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 target_link_libraries(cudf_spark_lib PRIVATE protobuf::libprotobuf-lite CUDA::cuda_driver
-                                             CUDA::nvrtc CUDA::nvJitLink)
+                                             CUDA::nvrtc CUDA::nvJitLink ${CMAKE_DL_LIBS})
 
 target_sources(
   cudf_spark_lib
@@ -272,7 +275,10 @@ target_sources(
            "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/data/logical_type.hpp"
            "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/data/column_handle.hpp"
            "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/data/batch_view.hpp"
+           "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/runtime/device_calibrator.hpp"
+           "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/runtime/elastic_lifecycle.hpp"
            "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/runtime/exec_context.hpp"
+           "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/runtime/offload_cost_model.hpp"
            "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/runtime/stream_dma.hpp"
            "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/interop/arrow_device.hpp"
            "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/expr/engine.hpp"

@@ -42,7 +42,10 @@ set(_expected_headers
   data/logical_type.hpp
   data/batch_view.hpp
   data/column_handle.hpp
+  runtime/device_calibrator.hpp
+  runtime/elastic_lifecycle.hpp
   runtime/exec_context.hpp
+  runtime/offload_cost_model.hpp
   runtime/stream_dma.hpp
   interop/arrow_device.hpp
   expr/engine.hpp

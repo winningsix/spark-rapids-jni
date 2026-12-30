@@ -90,6 +90,9 @@ Currently exported modules (**Multiply**, **Round**, and **JSONPath**):
 | `<cudf_spark/json_path.hpp>` | `cudf_spark_jni::inspect_json_path`, `cudf_spark_jni::parse_json_path` (Spark-compatible `get_json_object` `JSONPath` parser) |
 | `<cudf_spark/exception_with_row_index.hpp>` | `cudf_spark_jni::exception_with_row_index` thrown in ANSI mode with the first offending row index |
 | `<cudf_spark/exception_with_row_index_utilities.hpp>` | `cudf_spark_jni::throw_row_error_if_any` helper for ANSI overflow checks |
+| `<cudf_spark/runtime/device_calibrator.hpp>` | `cudf_spark::calibrate_device`, `cudf_spark::DeviceProfile`, `cudf_spark::estimate_operator_scratch`, `cudf_spark::WeightedPermitController` (zero-config pool, hysteresis spill, Copy-Engine/SM permit, and hybrid batch/coalesce sizing) |
+| `<cudf_spark/runtime/offload_cost_model.hpp>` | `cudf_spark::OffloadCostModel`, `cudf_spark::StageCostInput`, `cudf_spark::PoolQueueState`, `cudf_spark::OffloadDecision` (analytical Roofline + online log-space FPM stage routing) |
+| `<cudf_spark/runtime/elastic_lifecycle.hpp>` | `cudf_spark::ElasticWorkerLifecycle`, `cudf_spark::CloudNativeHttpEndpoint` (3-state graceful drain, instant drain cancellation, `pod-deletion-cost`, anti-flap scale-down gates, `cuCheckpoint` warm sleep, and HTTP `/metrics`/`/fpm`/`/readyz`/`/preStop`) |
 
 ### 1. Integral and Floating-Point `Multiply`
 
