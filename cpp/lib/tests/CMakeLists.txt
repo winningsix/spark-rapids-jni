@@ -107,6 +107,8 @@ if(OPS_BROTLI_LIBRARY)
 endif()
 ConfigureNativeTest(OPS_STATEFUL PUBLIC_HEADERS_ONLY ops_stateful.cpp)
 ConfigureNativeTest(ELASTIC_RUNTIME_TEST PUBLIC_HEADERS_ONLY elastic_runtime.cpp)
+ConfigureNativeTest(STREAMING_PRIMITIVES PUBLIC_HEADERS_ONLY streaming_primitives.cpp)
+ConfigureNativeTest(PUSH_CONCAT_SLAB PUBLIC_HEADERS_ONLY push_concat_slab.cpp)
 
 set(_ops_bloom "${CUDF_DIR}/python/cudf/cudf/tests/data/parquet/")
 if(EXISTS "${_ops_bloom}data_index_bloom_encoding_with_length.parquet"

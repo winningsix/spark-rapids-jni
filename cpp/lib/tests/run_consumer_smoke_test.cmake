@@ -26,9 +26,12 @@ file(RENAME "${_stage_dir}" "${_reloc_dir}")
 set(_expected_headers
   arithmetic.hpp
   cast.hpp
+  column_codecs.hpp
   conditionals.hpp
   datetime.hpp
+  dense_key_join.hpp
   json_eval.hpp
+  memory_estimator.hpp
   ops/agg_window.hpp
   ops/batch.hpp
   ops/io_parquet.hpp
@@ -36,8 +39,12 @@ set(_expected_headers
   ops/join_chain_executor.hpp
   ops/parquet_io.hpp
   ops/partial_stage.hpp
+  ops/push_concat_slab.hpp
   ops/shuffle_router.hpp
   ops/subgraph_executor.hpp
+  parquet_page_coalesce.hpp
+  parquet_page_upload.hpp
+  streaming_pre_agg.hpp
   strings.hpp
   data/logical_type.hpp
   data/batch_view.hpp
@@ -76,20 +83,33 @@ foreach(_hdr IN LISTS _expected_headers)
 endforeach()
 
 file(WRITE "${_src_dir}/main.cpp" [=[
+#include <cudf_spark/column_codecs.hpp>
 #include <cudf_spark/decimal_utils.hpp>
 #include <cudf_spark/exception_with_row_index.hpp>
 #include <cudf_spark/exception_with_row_index_utilities.hpp>
 #include <cudf_spark/json_path.hpp>
+#include <cudf_spark/memory_estimator.hpp>
 #include <cudf_spark/multiply.hpp>
+#include <cudf_spark/ops/push_concat_slab.hpp>
+#include <cudf_spark/parquet_page_coalesce.hpp>
 #include <cudf_spark/round_float.hpp>
 
 #include <cudf/column/column_factories.hpp>
 #include <cudf/fixed_point/fixed_point.hpp>
 
+#include <array>
+
 int main()
 {
   auto const parsed_path = cudf_spark_jni::parse_json_path("$.store.book[0]");
   if (!parsed_path.has_value() || parsed_path->size() != 3) { return 5; }
+  if (cudf_spark::ScratchEstimator::aligned_column(1, 4) != 320) { return 6; }
+  if (cudf_spark::assign_partition_owner_host(25, 100, 4) != 1) { return 7; }
+  cudf_spark::PushConcatSlabBuilder slab_builder{};
+  std::array<uint8_t, 4> const payload{1, 2, 3, 4};
+  slab_builder.append_block(payload, 2);
+  auto const slabs = slab_builder.finish();
+  if (slabs.size() != 1 || slabs[0].total_rows != 2) { return 8; }
   auto empty_dec = cudf::make_empty_column(
     cudf::data_type{cudf::type_id::DECIMAL128, numeric::scale_type{-4}});
   auto rounded =

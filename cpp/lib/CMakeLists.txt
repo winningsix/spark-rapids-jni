@@ -181,7 +181,11 @@ endif()
 
 add_library(
   cudf_spark_lib ${_cudf_spark_lib_type}
+  src/agg/streaming_pre_agg.cu
   src/arithmetic/arithmetic.cu
+  src/codec/column_codecs.cu
+  src/join/dense_key_join.cu
+  src/parquet/parquet_page_coalesce.cu
   src/runtime/device_calibrator.cu
   src/runtime/elastic_lifecycle.cpp
   src/runtime/offload_cost_model.cpp
@@ -201,6 +205,7 @@ add_library(
   src/ops/parquet_io.cu
   src/ops/parquet_sink.cpp
   src/ops/partial_stage.cu
+  src/ops/push_concat_slab.cpp
   src/ops/shuffle_router.cu
   src/ops/subgraph_executor.cu
   src/strings/strings.cu
@@ -258,9 +263,12 @@ target_sources(
          FILES
            "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/arithmetic.hpp"
            "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/cast.hpp"
+           "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/column_codecs.hpp"
            "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/conditionals.hpp"
            "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/datetime.hpp"
+           "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/dense_key_join.hpp"
            "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/json_eval.hpp"
+           "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/memory_estimator.hpp"
            "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/ops/agg_window.hpp"
            "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/ops/batch.hpp"
            "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/ops/io_parquet.hpp"
@@ -268,8 +276,12 @@ target_sources(
            "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/ops/join_chain_executor.hpp"
            "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/ops/parquet_io.hpp"
            "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/ops/partial_stage.hpp"
+           "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/ops/push_concat_slab.hpp"
            "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/ops/shuffle_router.hpp"
            "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/ops/subgraph_executor.hpp"
+           "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/parquet_page_coalesce.hpp"
+           "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/parquet_page_upload.hpp"
+           "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/streaming_pre_agg.hpp"
            "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/strings.hpp"
            "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/decimal_utils.hpp"
            "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/data/logical_type.hpp"
