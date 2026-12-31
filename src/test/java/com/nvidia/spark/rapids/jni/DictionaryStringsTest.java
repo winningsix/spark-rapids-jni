@@ -18,12 +18,13 @@ package com.nvidia.spark.rapids.jni;
 
 import ai.rapids.cudf.ColumnVector;
 import ai.rapids.cudf.ColumnView;
-import ai.rapids.cudf.DType;
 import ai.rapids.cudf.Scalar;
 import org.junit.jupiter.api.Test;
 
 import static ai.rapids.cudf.AssertUtils.assertColumnsAreEqual;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 public class DictionaryStringsTest {
 
@@ -31,8 +32,8 @@ public class DictionaryStringsTest {
   void testDictionaryScalarPredicatesWithoutExpansion() {
     try (ColumnVector flat = ColumnVector.fromStrings(
              "unused_prefix", "alpha_one", null, "beta_two", "alpha_one", "gamma_one");
-         ColumnVector dict = flat.dictionaryEncode();
-         ColumnView sliced = dict.subVector(1, 6);
+         DictionaryStrings.DictionaryColumn dict = DictionaryStrings.encode(flat);
+         DictionaryStrings.DictionaryColumn sliced = dict.subVector(1, 6);
          Scalar prefix = Scalar.fromString("alpha");
          Scalar suffix = Scalar.fromString("_one");
          Scalar substr = Scalar.fromString("ta_t");
@@ -49,32 +50,50 @@ public class DictionaryStringsTest {
   }
 
   @Test
+  void testBorrowedKeysAndIndicesPredicates() {
+    try (ColumnVector keys = ColumnVector.fromStrings("alpha_one", "beta_two", "gamma_one");
+         ColumnVector rawIndices = ColumnVector.fromBoxedInts(2, 0, null, 1, 0, 2);
+         ColumnView slicedIndices = rawIndices.subVector(1, 6);
+         Scalar prefix = Scalar.fromString("alpha");
+         Scalar suffix = Scalar.fromString("_one");
+         ColumnVector starts = DictionaryStrings.startsWith(keys, slicedIndices, prefix);
+         ColumnVector ends = DictionaryStrings.endsWith(keys, slicedIndices, suffix);
+         ColumnVector expStarts = ColumnVector.fromBoxedBooleans(true, null, false, true, false);
+         ColumnVector expEnds = ColumnVector.fromBoxedBooleans(true, null, false, true, true)) {
+      assertColumnsAreEqual(expStarts, starts);
+      assertColumnsAreEqual(expEnds, ends);
+    }
+  }
+
+  @Test
   void testDictionaryTransformsRetainAndDecodeSafelyAfterInputClose() {
-    ColumnVector upperRetained;
-    ColumnVector lowerDecoded;
-    ColumnVector trimmedRetained;
+    DictionaryStrings.DictionaryColumn upperRetained;
+    DictionaryStrings.DictionaryColumn lowerDecoded;
+    DictionaryStrings.DictionaryColumn trimmedRetained;
     try (ColumnVector flat = ColumnVector.fromStrings(
              " drop ", " Alpha ", null, " BETA ", " Alpha ", " BETA ");
-         ColumnVector dict = flat.dictionaryEncode();
-         ColumnView sliced = dict.subVector(1, 6)) {
+         DictionaryStrings.DictionaryColumn dict = DictionaryStrings.encode(flat);
+         DictionaryStrings.DictionaryColumn sliced = dict.subVector(1, 6)) {
       upperRetained = DictionaryStrings.toUpper(sliced, 16);
       lowerDecoded = DictionaryStrings.toLower(sliced, 1);
       trimmedRetained = DictionaryStrings.trim(sliced, 16);
     }
-    // Input dictionary and slice are now closed; verify returned ColumnVectors own all memory.
-    try (ColumnVector u = upperRetained;
-         ColumnVector l = lowerDecoded;
-         ColumnVector t = trimmedRetained;
+    // Input dictionary and slice are now closed; verify returned DictionaryColumns own all memory.
+    try (DictionaryStrings.DictionaryColumn u = upperRetained;
+         DictionaryStrings.DictionaryColumn l = lowerDecoded;
+         DictionaryStrings.DictionaryColumn t = trimmedRetained;
          ColumnVector uDecoded = u.decode();
+         ColumnVector lCol = l.decode();
          ColumnVector tDecoded = t.decode();
          ColumnVector expUpper = ColumnVector.fromStrings(" ALPHA ", null, " BETA ", " ALPHA ", " BETA ");
          ColumnVector expLower = ColumnVector.fromStrings(" alpha ", null, " beta ", " alpha ", " beta ");
          ColumnVector expTrim = ColumnVector.fromStrings("Alpha", null, "BETA", "Alpha", "BETA")) {
-      assertEquals(DType.DICTIONARY32, u.getType());
-      assertEquals(DType.STRING, l.getType());
-      assertEquals(DType.DICTIONARY32, t.getType());
+      assertTrue(u.isDictionaryEncoded());
+      assertEquals(5, u.getRowCount());
+      assertFalse(l.isDictionaryEncoded());
+      assertTrue(t.isDictionaryEncoded());
       assertColumnsAreEqual(expUpper, uDecoded);
-      assertColumnsAreEqual(expLower, l);
+      assertColumnsAreEqual(expLower, lCol);
       assertColumnsAreEqual(expTrim, tDecoded);
     }
   }
