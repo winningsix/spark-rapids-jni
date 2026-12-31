@@ -56,27 +56,25 @@ cudaError_t batch_memcpy_async(void *const *dsts, void const *const *srcs,
     cudaMemcpyAttributes attr{};
     attr.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
     std::size_t first = 0;
-    // On CUDA 13.0, concurrent large lists of exclusively small H2D
-    // transfers can fail at stream synchronization. Bound those submissions
-    // and leave at least two segments for the last batch.
-    constexpr std::size_t limit = 8;
-    if (direction == cudaMemcpyHostToDevice && count > limit &&
-        *std::max_element(sizes, sizes + count) <= 16384) {
-      while (count > limit) {
-        auto const n = count == limit + 1 ? limit - 1 : limit;
-        auto status = cudaMemcpyBatchAsync(dsts, srcs, sizes, n, &attr, &first,
-                                           1, stream);
-        if (status != cudaSuccess) {
-          return status;
-        }
-        count -= n;
-        srcs += n;
-        dsts += n;
-        sizes += n;
+    // Bound every cudaMemcpyBatchAsync submission (8 for <=16 KiB H2D lists, 32 for larger
+    // multi-file / multi-range batches such as 76-file Parquet coalescing) and always leave at
+    // least two segments in the final call so CUDA 13 never sees >64-segment descriptor rings
+    // or a degenerate 1-segment tail batch.
+    std::size_t const max_seg = *std::max_element(sizes, sizes + count);
+    std::size_t const limit =
+      (direction == cudaMemcpyHostToDevice && max_seg <= 16'384ULL) ? 8ULL : 32ULL;
+    while (count > limit) {
+      auto const n = (count == limit + 1ULL) ? (limit - 1ULL) : limit;
+      auto status  = cudaMemcpyBatchAsync(dsts, srcs, sizes, n, &attr, &first, 1, stream);
+      if (status != cudaSuccess) {
+        return status;
       }
+      count -= n;
+      srcs += n;
+      dsts += n;
+      sizes += n;
     }
-    return cudaMemcpyBatchAsync(dsts, srcs, sizes, count, &attr, &first, 1,
-                                stream);
+    return cudaMemcpyBatchAsync(dsts, srcs, sizes, count, &attr, &first, 1, stream);
   }
 #else
   (void)num_rows;

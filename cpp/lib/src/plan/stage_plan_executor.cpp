@@ -1275,11 +1275,81 @@ StagePlanNodePtr parse_node_json_val(JsonVal const& v)
 // =============================================================================
 
 struct DagRunner {
+  static constexpr std::size_t kMaxParquetFilesPerRead = 16ULL;
+  static constexpr std::size_t kMaxGatherTileRows      = 4'194'304ULL;
+
   std::span<cudf::table_view const> external_inputs;
   ExecContext& ctx;
   SpillTaskScope* spill_scope;
   std::size_t in_core_budget;
   StageExecutionResult& result;
+
+  bool prefers_streaming_batches(StagePlanNode const& node) const noexcept
+  {
+    if (spill_scope == nullptr) { return false; }
+    if (node.force_out_of_core) { return true; }
+    if (node.kind == StagePlanNodeKind::PARQUET_SCAN) {
+      return node.parquet_paths.size() > kMaxParquetFilesPerRead;
+    }
+    if (node.kind == StagePlanNodeKind::HASH_JOIN) {
+      return std::any_of(node.inputs.begin(), node.inputs.end(), [this](auto const& ch) {
+        return ch != nullptr && prefers_streaming_batches(*ch);
+      });
+    }
+    return false;
+  }
+
+  std::vector<SpillBatchId> eval_spilled_batches(StagePlanNode const& node)
+  {
+    JNI_EXPECTS(spill_scope != nullptr,
+                "eval_spilled_batches requires an active SpillTaskScope",
+                std::logic_error);
+    if (node.kind == StagePlanNodeKind::PARQUET_SCAN) {
+      JNI_EXPECTS(!node.parquet_paths.empty(),
+                  "PARQUET_SCAN requires at least one file path",
+                  std::invalid_argument);
+      std::vector<SpillBatchId> batches{};
+      for (std::size_t start = 0ULL; start < node.parquet_paths.size();
+           start += kMaxParquetFilesPerRead) {
+        spill_scope->trim_to_fit(spill_scope->gpu_budget() / 2ULL);
+        std::size_t const end =
+          std::min<std::size_t>(node.parquet_paths.size(), start + kMaxParquetFilesPerRead);
+        std::vector<std::string> group_paths(
+          node.parquet_paths.begin() + static_cast<std::ptrdiff_t>(start),
+          node.parquet_paths.begin() + static_cast<std::ptrdiff_t>(end));
+        auto builder =
+          cudf::io::parquet_reader_options::builder(cudf::io::source_info{group_paths});
+        if (!node.scan_columns.empty()) { builder.column_names(node.scan_columns); }
+        auto loaded = cudf::io::read_parquet(builder.build(), ctx.stream, ctx.mr);
+        result.metrics.rows_in += static_cast<uint64_t>(loaded.tbl->num_rows());
+        auto chunk_ids = spill_scope->put_chunked(std::move(loaded.tbl));
+        batches.insert(batches.end(), chunk_ids.begin(), chunk_ids.end());
+      }
+      return batches;
+    }
+    if (node.kind == StagePlanNodeKind::HASH_JOIN && prefers_streaming_batches(node)) {
+      JNI_EXPECTS(node.inputs.size() == 2, "HASH_JOIN expects 2 inputs", std::invalid_argument);
+      JNI_EXPECTS(!node.left_keys.empty() && node.left_keys.size() == node.right_keys.size(),
+                  "HASH_JOIN requires matching non-empty key lists",
+                  std::invalid_argument);
+      cudf::null_equality const neq =
+        node.null_safe_equal ? cudf::null_equality::EQUAL : cudf::null_equality::UNEQUAL;
+      auto l_ids   = eval_spilled_batches(*node.inputs[0]);
+      auto r_ids   = eval_spilled_batches(*node.inputs[1]);
+      auto out_ids = out_of_core_hash_join(*spill_scope,
+                                           std::move(l_ids),
+                                           std::move(r_ids),
+                                           node.left_keys,
+                                           node.right_keys,
+                                           node.join_kind,
+                                           neq);
+      result.metrics.last_join_engine = JoinEngineChoice::OUT_OF_CORE_CUCASCADE;
+      ++result.metrics.out_of_core_join_hits;
+      return out_ids;
+    }
+    auto tbl = eval_table(node);
+    return spill_scope->put_chunked(std::move(tbl));
+  }
 
   std::unique_ptr<cudf::table> eval_table(StagePlanNode const& node)
   {
@@ -1299,12 +1369,49 @@ struct DagRunner {
         JNI_EXPECTS(!node.parquet_paths.empty(),
                     "PARQUET_SCAN requires at least one file path",
                     std::invalid_argument);
-        auto builder = cudf::io::parquet_reader_options::builder(
-          cudf::io::source_info{node.parquet_paths});
-        if (!node.scan_columns.empty()) { builder.column_names(node.scan_columns); }
-        auto loaded = cudf::io::read_parquet(builder.build(), ctx.stream, ctx.mr);
-        result.metrics.rows_in += static_cast<uint64_t>(loaded.tbl->num_rows());
-        return std::move(loaded.tbl);
+        if (node.parquet_paths.size() <= kMaxParquetFilesPerRead) {
+          auto builder = cudf::io::parquet_reader_options::builder(
+            cudf::io::source_info{node.parquet_paths});
+          if (!node.scan_columns.empty()) { builder.column_names(node.scan_columns); }
+          auto loaded = cudf::io::read_parquet(builder.build(), ctx.stream, ctx.mr);
+          result.metrics.rows_in += static_cast<uint64_t>(loaded.tbl->num_rows());
+          return std::move(loaded.tbl);
+        }
+
+        // Coalesce >16 Parquet files (e.g. 76+ high-compression RLE/dict files) in bounded
+        // windows so multi-source descriptor uploads stay <=32 buffers and 64-bit row counts are
+        // verified before cudf::concatenate!
+        if (spill_scope != nullptr) {
+          auto chunk_ids = eval_spilled_batches(node);
+          return concat_spilled_batches(*spill_scope, chunk_ids);
+        }
+
+        std::vector<std::unique_ptr<cudf::table>> sub_tables{};
+        std::vector<cudf::table_view> sub_views{};
+        uint64_t total_rows = 0ULL;
+        for (std::size_t start = 0ULL; start < node.parquet_paths.size();
+             start += kMaxParquetFilesPerRead) {
+          std::size_t const end =
+            std::min<std::size_t>(node.parquet_paths.size(), start + kMaxParquetFilesPerRead);
+          std::vector<std::string> group_paths(
+            node.parquet_paths.begin() + static_cast<std::ptrdiff_t>(start),
+            node.parquet_paths.begin() + static_cast<std::ptrdiff_t>(end));
+          auto builder =
+            cudf::io::parquet_reader_options::builder(cudf::io::source_info{group_paths});
+          if (!node.scan_columns.empty()) { builder.column_names(node.scan_columns); }
+          auto loaded = cudf::io::read_parquet(builder.build(), ctx.stream, ctx.mr);
+          uint64_t const chunk_rows = static_cast<uint64_t>(loaded.tbl->num_rows());
+          result.metrics.rows_in += chunk_rows;
+          total_rows += chunk_rows;
+          JNI_EXPECTS(
+            total_rows <= static_cast<uint64_t>(std::numeric_limits<cudf::size_type>::max()),
+            "Multi-file PARQUET_SCAN row count exceeds 32-bit cuDF column limit",
+            std::overflow_error);
+          sub_tables.push_back(std::move(loaded.tbl));
+          sub_views.push_back(sub_tables.back()->view());
+        }
+        return sub_views.size() == 1ULL ? std::move(sub_tables.front())
+                                        : cudf::concatenate(sub_views, ctx.stream, ctx.mr);
       }
 
       case Kind::SUBSTRAIT_FILTER: {
@@ -1344,10 +1451,29 @@ struct DagRunner {
         JNI_EXPECTS(!node.left_keys.empty() && node.left_keys.size() == node.right_keys.size(),
                     "HASH_JOIN requires matching non-empty key lists",
                     std::invalid_argument);
-        auto left_tbl  = eval_table(*node.inputs[0]);
-        auto right_tbl = eval_table(*node.inputs[1]);
         cudf::null_equality const neq =
           node.null_safe_equal ? cudf::null_equality::EQUAL : cudf::null_equality::UNEQUAL;
+
+        if (spill_scope != nullptr &&
+            (node.force_out_of_core ||
+             (node.inputs[0]->kind == Kind::PARQUET_SCAN &&
+              node.inputs[0]->parquet_paths.size() > kMaxParquetFilesPerRead))) {
+          auto l_ids   = eval_spilled_batches(*node.inputs[0]);
+          auto r_ids   = eval_spilled_batches(*node.inputs[1]);
+          auto out_ids = out_of_core_hash_join(*spill_scope,
+                                               std::move(l_ids),
+                                               std::move(r_ids),
+                                               node.left_keys,
+                                               node.right_keys,
+                                               node.join_kind,
+                                               neq);
+          result.metrics.last_join_engine = JoinEngineChoice::OUT_OF_CORE_CUCASCADE;
+          ++result.metrics.out_of_core_join_hits;
+          return concat_spilled_batches(*spill_scope, out_ids);
+        }
+
+        auto left_tbl              = eval_table(*node.inputs[0]);
+        auto right_tbl             = eval_table(*node.inputs[1]);
         std::size_t const combined = left_tbl->alloc_size() + right_tbl->alloc_size();
         bool const must_spill =
           spill_scope != nullptr && (node.force_out_of_core || combined > in_core_budget);
@@ -1363,8 +1489,8 @@ struct DagRunner {
         }
 
         if (must_spill) {
-          auto l_ids = spill_scope->put_chunked(std::move(left_tbl));
-          auto r_ids = spill_scope->put_chunked(std::move(right_tbl));
+          auto l_ids   = spill_scope->put_chunked(std::move(left_tbl));
+          auto r_ids   = spill_scope->put_chunked(std::move(right_tbl));
           auto out_ids = out_of_core_hash_join(*spill_scope,
                                                std::move(l_ids),
                                                std::move(r_ids),
@@ -1377,7 +1503,7 @@ struct DagRunner {
           return concat_spilled_batches(*spill_scope, out_ids);
         }
 
-        // In-core `cuco` hash join path
+        // In-core `cuco` hash join path with 64-bit size_type overflow check & tiled gather!
         result.metrics.last_join_engine = JoinEngineChoice::CUCO_HASH;
         ++result.metrics.cuco_join_hits;
         auto const lk = left_tbl->view().select(node.left_keys);
@@ -1387,13 +1513,40 @@ struct DagRunner {
                                         cuda::device_buffer<cudf::size_type> const& ri,
                                         cudf::out_of_bounds_policy lp,
                                         cudf::out_of_bounds_policy rp) {
-          auto const cnt = static_cast<cudf::size_type>(li.size());
-          cudf::column_view const lm{cudf::data_type{cudf::type_id::INT32}, cnt, li.data(), nullptr, 0};
-          cudf::column_view const rm{cudf::data_type{cudf::type_id::INT32}, cnt, ri.data(), nullptr, 0};
-          auto lc = cudf::gather(left_tbl->view(), lm, lp, ctx.stream, ctx.mr)->release();
-          auto rc = cudf::gather(right_tbl->view(), rm, rp, ctx.stream, ctx.mr)->release();
-          lc.insert(lc.end(), std::make_move_iterator(rc.begin()), std::make_move_iterator(rc.end()));
-          return std::make_unique<cudf::table>(std::move(lc));
+          std::size_t const total_matches = li.size();
+          JNI_EXPECTS(
+            total_matches <= static_cast<std::size_t>(std::numeric_limits<cudf::size_type>::max()),
+            "In-core join row count exceeds 32-bit cuDF column limit",
+            std::overflow_error);
+          if (total_matches <= kMaxGatherTileRows) {
+            auto const cnt = static_cast<cudf::size_type>(total_matches);
+            cudf::column_view const lm{
+              cudf::data_type{cudf::type_id::INT32}, cnt, li.data(), nullptr, 0};
+            cudf::column_view const rm{
+              cudf::data_type{cudf::type_id::INT32}, cnt, ri.data(), nullptr, 0};
+            auto lc = cudf::gather(left_tbl->view(), lm, lp, ctx.stream, ctx.mr)->release();
+            auto rc = cudf::gather(right_tbl->view(), rm, rp, ctx.stream, ctx.mr)->release();
+            lc.insert(
+              lc.end(), std::make_move_iterator(rc.begin()), std::make_move_iterator(rc.end()));
+            return std::make_unique<cudf::table>(std::move(lc));
+          }
+          std::vector<std::unique_ptr<cudf::table>> tiles{};
+          std::vector<cudf::table_view> tile_views{};
+          for (std::size_t off = 0ULL; off < total_matches; off += kMaxGatherTileRows) {
+            auto const cnt = static_cast<cudf::size_type>(
+              std::min<std::size_t>(kMaxGatherTileRows, total_matches - off));
+            cudf::column_view const lm{
+              cudf::data_type{cudf::type_id::INT32}, cnt, li.data() + off, nullptr, 0};
+            cudf::column_view const rm{
+              cudf::data_type{cudf::type_id::INT32}, cnt, ri.data() + off, nullptr, 0};
+            auto lc = cudf::gather(left_tbl->view(), lm, lp, ctx.stream, ctx.mr)->release();
+            auto rc = cudf::gather(right_tbl->view(), rm, rp, ctx.stream, ctx.mr)->release();
+            lc.insert(
+              lc.end(), std::make_move_iterator(rc.begin()), std::make_move_iterator(rc.end()));
+            tiles.push_back(std::make_unique<cudf::table>(std::move(lc)));
+            tile_views.push_back(tiles.back()->view());
+          }
+          return cudf::concatenate(tile_views, ctx.stream, ctx.mr);
         };
         switch (node.join_kind) {
           case OutOfCoreJoinKind::INNER: {
@@ -1439,6 +1592,23 @@ struct DagRunner {
 
       case Kind::AGGREGATE: {
         JNI_EXPECTS(node.inputs.size() == 1, "AGGREGATE expects 1 input", std::invalid_argument);
+        if (spill_scope != nullptr &&
+            (node.force_out_of_core || prefers_streaming_batches(*node.inputs[0]))) {
+          auto ids = eval_spilled_batches(*node.inputs[0]);
+          std::vector<SpillBatchId> out_ids =
+            node.distinct_measures.empty()
+              ? out_of_core_hash_aggregate(
+                  *spill_scope, std::move(ids), node.group_keys, node.aggregates)
+              : out_of_core_multi_distinct(*spill_scope,
+                                           std::move(ids),
+                                           node.group_keys,
+                                           node.distinct_measures,
+                                           node.aggregates);
+          result.metrics.last_agg_engine = AggEngineChoice::OUT_OF_CORE_CUCASCADE;
+          ++result.metrics.out_of_core_agg_hits;
+          return concat_spilled_batches(*spill_scope, out_ids);
+        }
+
         auto child = eval_table(*node.inputs[0]);
         bool const must_spill =
           spill_scope != nullptr &&

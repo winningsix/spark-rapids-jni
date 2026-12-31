@@ -8,6 +8,9 @@
 #include <cudf/io/experimental/hybrid_scan.hpp>
 #include <cudf/io/parquet_io_utils.hpp>
 #include <cudf/io/parquet_schema.hpp>
+#include <cudf/utilities/error.hpp>
+#include <limits>
+#include <stdexcept>
 #include <thrust/copy.h>
 #include <thrust/iterator/counting_iterator.h>
 #include <thrust/system/cuda/execution_policy.h>
@@ -55,6 +58,10 @@ ScanResult HybridParquetScan::read(io::datasource& source, cudf::ast::expression
 #endif
     if (groups.empty()) return result;
   }
+  auto const candidate_rows = reader.total_rows_in_row_groups(groups);
+  CUDF_EXPECTS(candidate_rows <= static_cast<std::size_t>(std::numeric_limits<cudf::size_type>::max()),
+               "HybridParquetScan candidate rows exceed 32-bit cuDF column limit",
+               std::overflow_error);
   auto mask = reader.build_all_true_row_mask(groups, s, mr);
   constexpr auto skip_pages = xp::use_data_page_mask::YES;
   {

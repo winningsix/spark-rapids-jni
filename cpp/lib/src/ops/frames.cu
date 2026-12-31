@@ -440,9 +440,12 @@ std::vector<cudf::packed_columns> CoalescedLz4PartitionBatch::decode(ExecContext
   std::size_t total_raw = 0;
   for (auto const& entry : partitions) {
     total_raw += entry.raw_size;
+    auto gpu_buf = std::make_unique<rmm::device_buffer>(entry.raw_size, ctx.stream, ctx.mr);
+    if (entry.raw_size > 0ULL) {
+      JNI_CUDA_TRY(cudaMemsetAsync(gpu_buf->data(), 0, entry.raw_size, ctx.stream.get()));
+    }
     result.push_back(cudf::packed_columns{
-      std::make_unique<std::vector<uint8_t>>(entry.metadata),
-      std::make_unique<rmm::device_buffer>(entry.raw_size, ctx.stream, ctx.mr)});
+      std::make_unique<std::vector<uint8_t>>(entry.metadata), std::move(gpu_buf)});
   }
 
   if (total_blocks == 0) { return result; }

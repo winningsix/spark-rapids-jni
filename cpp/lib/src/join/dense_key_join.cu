@@ -31,12 +31,13 @@ namespace {
 
 __global__ void bounds_kernel(dense_key_join join, dense_key_domain* domains)
 {
-  auto const key  = join.keys[blockIdx.y];
-  auto const idx  = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
-  bool const live = idx < key.rows;
-  int const value = live ? key.domain[idx] : 0;
-  int lo          = live ? value : INT_MAX;
-  int hi          = live ? value : INT_MIN;
+  auto const key      = join.keys[blockIdx.y];
+  uint64_t const uidx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  bool const live     = uidx < static_cast<uint64_t>(key.rows);
+  auto const idx      = live ? static_cast<int>(uidx) : 0;
+  int const value     = live ? key.domain[idx] : 0;
+  int lo              = live ? value : INT_MAX;
+  int hi              = live ? value : INT_MIN;
 #if __CUDA_ARCH__ >= 800
   lo = __reduce_min_sync(0xffff'ffffU, lo);
   hi = __reduce_max_sync(0xffff'ffffU, hi);
@@ -63,8 +64,9 @@ __global__ void initialize_domains_kernel(dense_key_domain* domains)
 
 __global__ void build_lookup_kernel(dense_key_join::key key, int* duplicate)
 {
-  auto const idx = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
-  if (idx >= key.rows) { return; }
+  uint64_t const uidx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (uidx >= static_cast<uint64_t>(key.rows)) { return; }
+  auto const idx     = static_cast<int>(uidx);
   int64_t const slot = static_cast<int64_t>(key.domain[idx]) - key.minimum;
   if (slot < 0 || slot >= key.extent) {
     atomicExch(duplicate, 1);
@@ -73,14 +75,16 @@ __global__ void build_lookup_kernel(dense_key_join::key key, int* duplicate)
   if (atomicCAS(key.lookup + slot, -1, idx) != -1) { atomicExch(duplicate, 1); }
 }
 
-__device__ int lookup_key_row(dense_key_join::key key, unsigned row_idx)
+__device__ int lookup_key_row(dense_key_join::key key, uint64_t row_idx)
 {
-  if (key.valid != nullptr && (key.valid[row_idx >> 5U] & (1U << (row_idx & 31U))) == 0U) {
+  if (key.valid != nullptr &&
+      (key.valid[row_idx >> 5ULL] & (1U << static_cast<uint32_t>(row_idx & 31ULL))) == 0U) {
     return -1;
   }
   int64_t const pos = static_cast<int64_t>(key.values[row_idx]) - key.minimum;
   if (pos < 0 || pos >= key.extent) { return -1; }
-  return key.lookup != nullptr ? key.lookup[pos] : static_cast<int>(pos);
+  int const mapped = key.lookup != nullptr ? key.lookup[pos] : static_cast<int>(pos);
+  return (mapped >= 0 && mapped < key.rows) ? mapped : -1;
 }
 
 __global__ void map_rows_kernel(dense_key_join::key key,
@@ -88,8 +92,8 @@ __global__ void map_rows_kernel(dense_key_join::key key,
                                 int* output,
                                 uint32_t* misses)
 {
-  unsigned const idx = blockIdx.x * blockDim.x + threadIdx.x;
-  bool const in_range = idx < static_cast<unsigned>(rows);
+  uint64_t const idx  = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  bool const in_range = idx < static_cast<uint64_t>(rows);
   int const row       = in_range ? lookup_key_row(key, idx) : -1;
   if (in_range) { output[idx] = row; }
   uint32_t const mask = __ballot_sync(0xffff'ffffU, in_range && row < 0);
@@ -98,11 +102,12 @@ __global__ void map_rows_kernel(dense_key_join::key key,
   }
 }
 
-__global__ void probe_kernel(dense_key_join join, int rows, int* count)
+__global__ void probe_kernel(dense_key_join join, int rows, int const* duplicate, int* count)
 {
-  unsigned const idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (*duplicate != 0) { return; }
+  uint64_t const idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   int offsets[dense_key_join::max_keys]{};
-  bool keep = idx < static_cast<unsigned>(rows);
+  bool keep = idx < static_cast<uint64_t>(rows);
   for (int j = 0; j < join.key_count && keep; ++j) {
     offsets[j] = lookup_key_row(join.keys[j], idx);
     keep       = offsets[j] >= 0;
@@ -114,6 +119,7 @@ __global__ void probe_kernel(dense_key_join join, int rows, int* count)
   int const base   = (lane == leader) ? atomicAdd(count, cuda::std::popcount(mask)) : 0;
   int const out_row =
     __shfl_sync(mask, base, leader) + cuda::std::popcount(mask & ((1U << lane) - 1U));
+  if (out_row < 0 || out_row >= rows) { return; }
   for (int j = 0; j < join.column_count; ++j) {
     int const dim_idx = join.dim[j];
     join.dst[j][out_row] =
@@ -224,7 +230,7 @@ cudaError_t probe_domains(dense_key_join const& join,
     if (status != cudaSuccess) { return status; }
   }
   probe_kernel<<<(static_cast<unsigned>(fact_rows) + 255U) / 256U, 256, 0, raw_stream>>>(
-    join, fact_rows, result + 1);
+    join, fact_rows, result, result + 1);
   return cudaGetLastError();
 }
 

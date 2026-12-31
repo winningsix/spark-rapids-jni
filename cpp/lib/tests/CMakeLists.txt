@@ -127,9 +127,12 @@ target_link_options(
 if(TARGET kvikio::kvikio)
   if(CUFILE_INCLUDE_DIR)
     target_include_directories(STAGE_PLAN_EXECUTOR SYSTEM PRIVATE "${CUFILE_INCLUDE_DIR}")
+    target_include_directories(RTM500_AND_SATURATION_OPS SYSTEM PRIVATE "${CUFILE_INCLUDE_DIR}")
   endif()
   target_link_libraries(STAGE_PLAN_EXECUTOR PRIVATE kvikio::kvikio)
   target_compile_definitions(STAGE_PLAN_EXECUTOR PRIVATE HAVE_KVIKIO)
+  target_link_libraries(RTM500_AND_SATURATION_OPS PRIVATE kvikio::kvikio)
+  target_compile_definitions(RTM500_AND_SATURATION_OPS PRIVATE HAVE_KVIKIO)
 endif()
 
 set(_ops_bloom "${CUDF_DIR}/python/cudf/cudf/tests/data/parquet/")

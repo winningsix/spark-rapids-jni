@@ -174,6 +174,10 @@ std::unique_ptr<cudf::table> materialize_pair_join(
   cudf::out_of_bounds_policy right_policy,
   ExecContext& ctx)
 {
+  JNI_EXPECTS(
+    left_idx.size() <= static_cast<std::size_t>(std::numeric_limits<cudf::size_type>::max()),
+    "Single-table join output exceeds 32-bit cuDF row limit",
+    std::overflow_error);
   auto const count = static_cast<cudf::size_type>(left_idx.size());
   cudf::column_view const left_map{
     cudf::data_type{cudf::type_id::INT32}, count, left_idx.data(), nullptr, 0};
@@ -186,6 +190,149 @@ std::unique_ptr<cudf::table> materialize_pair_join(
                   std::make_move_iterator(right_out.begin()),
                   std::make_move_iterator(right_out.end()));
   return std::make_unique<cudf::table>(std::move(left_out));
+}
+
+std::size_t estimate_row_width_bytes(cudf::table_view tv) noexcept
+{
+  std::size_t width = 0ULL;
+  for (cudf::size_type c = 0; c < tv.num_columns(); ++c) {
+    auto const col = tv.column(c);
+    if (cudf::is_fixed_width(col.type())) {
+      width += cudf::size_of(col.type());
+    } else {
+      width += 32ULL;
+    }
+  }
+  return std::max<std::size_t>(8ULL, width);
+}
+
+void append_pair_join_tiled(SpillTaskScope& scope,
+                            std::vector<SpillBatchId>& dst,
+                            cudf::table_view left,
+                            cudf::table_view right,
+                            cuda::device_buffer<cudf::size_type> const& left_idx,
+                            cuda::device_buffer<cudf::size_type> const& right_idx,
+                            cudf::out_of_bounds_policy left_policy,
+                            cudf::out_of_bounds_policy right_policy,
+                            std::size_t budget)
+{
+  auto& ctx               = scope.context();
+  std::size_t const total = left_idx.size();
+  if (total == 0ULL) {
+    auto l_empty = cudf::empty_like(left)->release();
+    auto r_empty = cudf::empty_like(right)->release();
+    l_empty.insert(
+      l_empty.end(), std::make_move_iterator(r_empty.begin()), std::make_move_iterator(r_empty.end()));
+    dst.push_back(scope.put(std::make_unique<cudf::table>(std::move(l_empty))));
+    return;
+  }
+
+  std::size_t const row_width = estimate_row_width_bytes(left) + estimate_row_width_bytes(right);
+  std::size_t const tile_cap =
+    std::clamp<std::size_t>(budget / row_width, 1'024ULL, 4'194'304ULL);
+
+  for (std::size_t offset = 0ULL; offset < total; offset += tile_cap) {
+    scope.trim_to_fit(std::min<std::size_t>(scope.gpu_budget() / 2ULL, budget));
+    auto const tile_cnt =
+      static_cast<cudf::size_type>(std::min<std::size_t>(tile_cap, total - offset));
+    cudf::column_view const left_map{
+      cudf::data_type{cudf::type_id::INT32}, tile_cnt, left_idx.data() + offset, nullptr, 0};
+    cudf::column_view const right_map{
+      cudf::data_type{cudf::type_id::INT32}, tile_cnt, right_idx.data() + offset, nullptr, 0};
+
+    auto left_out  = cudf::gather(left, left_map, left_policy, ctx.stream, ctx.mr)->release();
+    auto right_out = cudf::gather(right, right_map, right_policy, ctx.stream, ctx.mr)->release();
+    left_out.insert(left_out.end(),
+                    std::make_move_iterator(right_out.begin()),
+                    std::make_move_iterator(right_out.end()));
+    append_chunked(scope, dst, std::make_unique<cudf::table>(std::move(left_out)), budget);
+  }
+}
+
+std::unique_ptr<cudf::table> execute_in_core_join(
+  cudf::table_view left,
+  cudf::table_view right,
+  std::vector<cudf::size_type> const& left_key_indices,
+  std::vector<cudf::size_type> const& right_key_indices,
+  OutOfCoreJoinKind join_kind,
+  cudf::null_equality compare_nulls,
+  ExecContext& ctx);
+
+void execute_in_core_join_into_scope(SpillTaskScope& scope,
+                                     std::vector<SpillBatchId>& dst,
+                                     cudf::table_view left,
+                                     cudf::table_view right,
+                                     std::vector<cudf::size_type> const& left_key_indices,
+                                     std::vector<cudf::size_type> const& right_key_indices,
+                                     OutOfCoreJoinKind join_kind,
+                                     cudf::null_equality compare_nulls,
+                                     std::size_t budget)
+{
+  auto& ctx        = scope.context();
+  bool const widen = std::invoke([left, right, &left_key_indices, &right_key_indices] {
+    for (std::size_t i = 0; i < left_key_indices.size(); ++i) {
+      if (left.column(left_key_indices[i]).type().id() !=
+          right.column(right_key_indices[i]).type().id()) {
+        return true;
+      }
+    }
+    return false;
+  });
+  auto lkeys = build_normalized_keys(left, left_key_indices, widen, ctx);
+  auto rkeys = build_normalized_keys(right, right_key_indices, widen, ctx);
+
+  switch (join_kind) {
+    case OutOfCoreJoinKind::INNER: {
+      auto [l_idx, r_idx] =
+        cudf::inner_join(lkeys.table(), rkeys.table(), compare_nulls, ctx.stream, ctx.mr);
+      append_pair_join_tiled(scope,
+                             dst,
+                             left,
+                             right,
+                             *l_idx,
+                             *r_idx,
+                             cudf::out_of_bounds_policy::DONT_CHECK,
+                             cudf::out_of_bounds_policy::DONT_CHECK,
+                             budget);
+      return;
+    }
+    case OutOfCoreJoinKind::LEFT_OUTER: {
+      auto [l_idx, r_idx] =
+        cudf::left_join(lkeys.table(), rkeys.table(), compare_nulls, ctx.stream, ctx.mr);
+      append_pair_join_tiled(scope,
+                             dst,
+                             left,
+                             right,
+                             *l_idx,
+                             *r_idx,
+                             cudf::out_of_bounds_policy::DONT_CHECK,
+                             cudf::out_of_bounds_policy::NULLIFY,
+                             budget);
+      return;
+    }
+    case OutOfCoreJoinKind::FULL_OUTER: {
+      auto [l_idx, r_idx] =
+        cudf::full_join(lkeys.table(), rkeys.table(), compare_nulls, ctx.stream, ctx.mr);
+      append_pair_join_tiled(scope,
+                             dst,
+                             left,
+                             right,
+                             *l_idx,
+                             *r_idx,
+                             cudf::out_of_bounds_policy::NULLIFY,
+                             cudf::out_of_bounds_policy::NULLIFY,
+                             budget);
+      return;
+    }
+    default:
+      append_chunked(
+        scope,
+        dst,
+        execute_in_core_join(
+          left, right, left_key_indices, right_key_indices, join_kind, compare_nulls, ctx),
+        budget);
+      return;
+  }
 }
 
 std::unique_ptr<cudf::table> execute_in_core_join(
@@ -434,9 +581,14 @@ std::unique_ptr<cudf::table> concat_spilled_batches(SpillTaskScope& scope,
   std::vector<cudf::table_view> views{};
   owned.reserve(batches.size());
   views.reserve(batches.size());
+  uint64_t total_rows = 0ULL;
   for (SpillBatchId const id : batches) {
     owned.push_back(scope.take(id));
     views.push_back(owned.back()->view());
+    total_rows += static_cast<uint64_t>(views.back().num_rows());
+    JNI_EXPECTS(total_rows <= static_cast<uint64_t>(std::numeric_limits<cudf::size_type>::max()),
+                "Concatenated spilled batches exceed 32-bit cuDF row limit",
+                std::overflow_error);
   }
   return cudf::concatenate(views, ctx.stream, ctx.mr);
 }
@@ -470,11 +622,15 @@ std::vector<SpillBatchId> out_of_core_hash_join(
     auto left_tbl  = concat_spilled_batches(scope, left_batches);
     auto right_tbl = concat_spilled_batches(scope, right_batches);
     std::vector<SpillBatchId> out{};
-    append_chunked(
+    execute_in_core_join_into_scope(
       scope,
       out,
-      execute_in_core_join(
-        left_tbl->view(), right_tbl->view(), left_key_indices, right_key_indices, join_kind, compare_nulls, ctx),
+      left_tbl->view(),
+      right_tbl->view(),
+      left_key_indices,
+      right_key_indices,
+      join_kind,
+      compare_nulls,
       budget);
     return out;
   }
@@ -564,16 +720,15 @@ std::vector<SpillBatchId> out_of_core_hash_join(
           auto right_tile = scope.take(r_parts[k]);
           if (!right_proto) { right_proto = cudf::empty_like(right_tile->view()); }
           if (left_tile->num_rows() > 0 && right_tile->num_rows() > 0) {
-            append_chunked(scope,
-                           out,
-                           execute_in_core_join(left_tile->view(),
-                                                right_tile->view(),
-                                                left_key_indices,
-                                                right_key_indices,
-                                                OutOfCoreJoinKind::INNER,
-                                                compare_nulls,
-                                                ctx),
-                           budget);
+            execute_in_core_join_into_scope(scope,
+                                            out,
+                                            left_tile->view(),
+                                            right_tile->view(),
+                                            left_key_indices,
+                                            right_key_indices,
+                                            OutOfCoreJoinKind::INNER,
+                                            compare_nulls,
+                                            budget);
             if (unmatched && unmatched->num_rows() > 0) {
               unmatched = execute_in_core_join(unmatched->view(),
                                                right_tile->view(),
@@ -598,11 +753,15 @@ std::vector<SpillBatchId> out_of_core_hash_join(
     } else {
       auto left_tbl  = concat_spilled_batches(scope, l_parts);
       auto right_tbl = concat_spilled_batches(scope, r_parts);
-      append_chunked(
+      execute_in_core_join_into_scope(
         scope,
         out,
-        execute_in_core_join(
-          left_tbl->view(), right_tbl->view(), left_key_indices, right_key_indices, join_kind, compare_nulls, ctx),
+        left_tbl->view(),
+        right_tbl->view(),
+        left_key_indices,
+        right_key_indices,
+        join_kind,
+        compare_nulls,
         budget);
     }
   }

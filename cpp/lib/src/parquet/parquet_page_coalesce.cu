@@ -38,14 +38,16 @@ cudaError_t upload(Plan const& plan,
     return cudaErrorInvalidValue;
   }
 
-  std::size_t const count = plan.ranges().size() + 1;
+  std::size_t const dir_bytes = plan.directory().size_bytes();
+  std::size_t const count     = plan.ranges().size() + (dir_bytes > 0 ? 1ULL : 0ULL);
   std::vector<void*> dst(count);
   std::vector<void const*> src(count);
   std::vector<std::size_t> sizes(count);
   std::size_t idx = 0;
   std::size_t pos = 0;
   for (Range const range : plan.ranges()) {
-    if (range.offset < file_offset || range.offset - file_offset > source.size() ||
+    if (range.bytes == 0 || range.offset < file_offset ||
+        range.offset - file_offset > source.size() ||
         range.bytes > source.size() - (range.offset - file_offset)) {
       return cudaErrorInvalidValue;
     }
@@ -55,9 +57,11 @@ cudaError_t upload(Plan const& plan,
     ++idx;
     pos += static_cast<std::size_t>(range.bytes);
   }
-  src[idx]   = plan.directory().data();
-  dst[idx]   = directory.data();
-  sizes[idx] = plan.directory().size_bytes();
+  if (dir_bytes > 0) {
+    src[idx]   = plan.directory().data();
+    dst[idx]   = directory.data();
+    sizes[idx] = dir_bytes;
+  }
 
   cudaStream_t const raw_stream = stream.get();
   if (raw_stream != nullptr && raw_stream != cudaStreamLegacy && count > 2) {

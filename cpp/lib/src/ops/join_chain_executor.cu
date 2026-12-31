@@ -97,9 +97,10 @@ __device__ Row resolve(Row const* ids, Row i, Row size, int* invalid)
 __global__ void build_index(
   Keys keys, Row const* ids, Row n, Row* heads, uint32_t mask, Row* next, Status* state)
 {
-  Row i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= n) return;
-  Row row = resolve(ids, i, keys.size, &state->invalid);
+  int64_t const tid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (tid >= static_cast<int64_t>(n)) return;
+  Row const i = static_cast<Row>(tid);
+  Row row     = resolve(ids, i, keys.size, &state->invalid);
   if (row >= 0 && keys.valid(row)) { next[i] = atomicExch(heads + bucket(keys[row], mask), i); }
 }
 
@@ -116,16 +117,17 @@ __global__ void probe_index(Keys probe,
                             Row* right,
                             Status* state)
 {
-  Row i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= n) return;
-  Row row = resolve(ids, i, probe.size, &state->invalid);
+  int64_t const tid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (tid >= static_cast<int64_t>(n)) return;
+  Row const i = static_cast<Row>(tid);
+  Row row     = resolve(ids, i, probe.size, &state->invalid);
   if (row < 0 || !probe.valid(row)) return;
   auto key = probe[row];
   for (Row j = heads[bucket(key, mask)]; j >= 0; j = next[j]) {
-    Row other = build_ids ? build_ids[j] : j;
-    if (build[other] == key) {
+    Row other = resolve(build_ids, j, build.size, &state->invalid);
+    if (other >= 0 && build[other] == key) {
       auto pos = atomicAdd(&state->matches, 1ULL);
-      if (pos < capacity) {
+      if (capacity > 0 && pos < static_cast<Count>(capacity)) {
         left[pos]  = i;
         right[pos] = other;
       }
@@ -135,11 +137,20 @@ __global__ void probe_index(Keys probe,
 
 __global__ void compose(Row const* source, Row const* positions, Row n, Row* out)
 {
-  Row i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < n) {
-    Row pos = positions ? positions[i] : i;
-    out[i]  = source ? source[pos] : pos;
+  int64_t const tid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (tid < static_cast<int64_t>(n)) {
+    Row const i = static_cast<Row>(tid);
+    Row pos     = positions ? positions[i] : i;
+    out[i]      = source ? source[pos] : pos;
   }
+}
+
+__global__ void validate_gather_map(Row const* map, Row map_len, Row upper_bound, int* invalid)
+{
+  int64_t const tid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (tid >= static_cast<int64_t>(map_len)) return;
+  Row const idx = map[tid];
+  if (idx < 0 || idx >= upper_bound) { atomicExch(invalid, 1); }
 }
 
 std::pair<Map, Map> join(
@@ -260,13 +271,26 @@ std::unique_ptr<cudf::table> JoinChainExecutor::materialize(BatchView const& pro
   for (size_t i = 0; i < maps.size(); ++i) {
     auto const& batch = i ? steps[i - 1].build : probe;
     auto const& map   = maps[i];
-    if (map.size() != maps.front().size() || map.size() > INT32_MAX)
+    if (map.size() != maps.front().size())
       throw std::invalid_argument("Invalid map size");
+    if (map.size() > static_cast<std::size_t>(INT32_MAX))
+      throw std::overflow_error("Join gather map exceeds 32-bit cuDF row limit");
     std::vector<cudf::column_view> views;
     for (auto const& col : batch.columns()) {
       if (col.size() != batch.physical_base_rows() || col.encoding() != ColumnEncoding::FLAT)
         throw std::invalid_argument("Expected flat payloads matching batch size");
       views.push_back(col.flat_view());
+    }
+    if (!map.is_empty() && !views.empty()) {
+      rmm::device_uvector<int> bad_map(1, ctx.stream, cudf::get_current_device_resource_ref());
+      CUDF_CUDA_TRY(cudaMemsetAsync(bad_map.data(), 0, sizeof(int), ctx.stream.get()));
+      Row const map_rows = static_cast<Row>(map.size());
+      validate_gather_map<<<blocks(map_rows), threads, 0, ctx.stream.get()>>>(
+        map.data(), map_rows, batch.physical_base_rows(), bad_map.data());
+      CUDF_CUDA_TRY(cudaGetLastError());
+      if (read_scalar(bad_map, ctx) != 0) {
+        throw std::out_of_range("Out-of-bounds row index in JoinChainExecutor::materialize");
+      }
     }
     auto gathered =
       cudf::gather(cudf::table_view{views},

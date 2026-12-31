@@ -7,6 +7,7 @@
 #include <cuda/atomic>
 #include <cudf_spark/ops/join_chain.hpp>
 #include <cudf_spark/ops/subgraph_executor.hpp>
+#include <stdexcept>
 
 namespace cudf_spark::ops {
 namespace {
@@ -182,22 +183,29 @@ template <bool emit>
 __global__ void probe(const __grid_constant__ Index index, const __grid_constant__ Probe left,
                       word* total, int* starts, int count, int* output)
 {
-  int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= left.n) return;
+  int64_t const tid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (tid >= static_cast<int64_t>(left.n)) return;
+  int const i = static_cast<int>(tid);
   int r = left.row(left.side, i);
   int key;
   if (!left.key.read(r, key)) return;
-  int offset = emit ? starts[i] : 0;
+  int64_t offset = emit ? static_cast<int64_t>(starts[i]) : 0LL;
   for (int j = index.heads[index.bucket(key)]; j != -1; j = index.next[j]) {
     int b = physical(index.selection, j);
     if (index.keys.tuple.compare(b, left.key.tuple, r) != 0) continue;
     if constexpr (emit) {
-      for (int t = 0; t < left.tables; ++t) output[size_t(t) * count + offset] = left.row(t, i);
-      output[size_t(left.tables) * count + offset] = b;
+      if (offset >= 0 && offset < static_cast<int64_t>(count)) {
+        for (int t = 0; t < left.tables; ++t)
+          output[size_t(t) * count + static_cast<size_t>(offset)] = left.row(t, i);
+        output[size_t(left.tables) * count + static_cast<size_t>(offset)] = b;
+      }
     }
     ++offset;
   }
-  if constexpr (!emit) starts[i] = atomicAdd(total, word(offset));
+  if constexpr (!emit) {
+    word const prev = atomicAdd(total, static_cast<word>(offset));
+    starts[i]       = prev <= static_cast<word>(INT_MAX) ? static_cast<int>(prev) : INT_MAX;
+  }
 }
 } // namespace
 
@@ -252,8 +260,10 @@ JoinResult JoinChain::run(BatchView const& first, std::span<JoinStep const> step
       word matches = 0;
       CUDF_CUDA_TRY(cudaMemcpyAsync(&matches, total, sizeof(word), cudaMemcpyDeviceToHost, s));
       ctx.stream.sync();
-      CUDF_EXPECTS(matches <= INT_MAX, "Join result too large");
-      result.count = matches;
+      CUDF_EXPECTS(matches <= static_cast<word>(INT_MAX),
+                   "Join result too large",
+                   std::overflow_error);
+      result.count = static_cast<int>(matches);
       auto ids = std::make_shared<rmm::device_uvector<int>>(matches * (left.tables + 1), ctx.stream,
                                                             ctx.mr);
       if (matches) {

@@ -14,15 +14,23 @@
  * limitations under the License.
  */
 
+#include <cudf_spark/dense_key_join.hpp>
 #include <cudf_spark/ops/exact_reduction.hpp>
+#include <cudf_spark/ops/join_chain_executor.hpp>
 #include <cudf_spark/ops/kudo_split_assemble.hpp>
 #include <cudf_spark/ops/packed_pages.hpp>
 #include <cudf_spark/ops/shuffle_router.hpp>
+#include <cudf_spark/parquet_page_coalesce.hpp>
+#include <cudf_spark/parquet_page_upload.hpp>
+#include <cudf_spark/plan/stage_plan_ir.hpp>
 #include <cudf_spark/runtime/device_calibrator.hpp>
+#include <cudf_spark/runtime/stream_dma.hpp>
+#include <cudf_spark/spill/cucascade_pool.hpp>
 
 #include <cudf/column/column_factories.hpp>
 #include <cudf/contiguous_split.hpp>
 #include <cudf/copying.hpp>
+#include <cudf/io/parquet.hpp>
 #include <cudf/sorting.hpp>
 #include <cudf/strings/strings_column_view.hpp>
 #include <cudf/utilities/pinned_memory.hpp>
@@ -32,6 +40,9 @@
 #include <cudf_test/cudf_gtest.hpp>
 #include <cudf_test/table_utilities.hpp>
 
+#ifdef HAVE_KVIKIO
+#include <kvikio/bounce_buffer.hpp>
+#endif
 #include <rmm/cuda_device.hpp>
 #include <rmm/device_buffer.hpp>
 #include <rmm/mr/cuda_async_memory_resource.hpp>
@@ -49,13 +60,16 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <limits>
 #include <map>
 #include <memory>
 #include <numeric>
+#include <stdexcept>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 extern "C" {
@@ -136,6 +150,54 @@ namespace {
 constexpr std::size_t kMiB = 1'048'576ULL;
 constexpr std::size_t kGiB = 1'073'741'824ULL;
 
+struct ZeroInitInputMr final {
+  cuda::mr::device_resource_ref upstream;
+  explicit ZeroInitInputMr(cuda::mr::device_resource_ref u) : upstream(u) {}
+
+  [[nodiscard]] void* allocate(cuda::stream_ref s,
+                               std::size_t bytes,
+                               std::size_t alignment = rmm::CUDA_ALLOCATION_ALIGNMENT)
+  {
+    void* p = upstream.allocate(s, bytes, alignment);
+    if (p != nullptr && bytes > 0ULL) { (void)cudaMemsetAsync(p, 0, bytes, s.get()); }
+    return p;
+  }
+
+  void deallocate(cuda::stream_ref s,
+                  void* p,
+                  std::size_t bytes,
+                  std::size_t alignment = rmm::CUDA_ALLOCATION_ALIGNMENT) noexcept
+  {
+    upstream.deallocate(s, p, bytes, alignment);
+  }
+
+  [[nodiscard]] void* allocate_sync(std::size_t bytes,
+                                    std::size_t alignment = rmm::CUDA_ALLOCATION_ALIGNMENT)
+  {
+    void* p = upstream.allocate_sync(bytes, alignment);
+    if (p != nullptr && bytes > 0ULL) { (void)cudaMemset(p, 0, bytes); }
+    return p;
+  }
+
+  void deallocate_sync(void* p,
+                       std::size_t bytes,
+                       std::size_t alignment = rmm::CUDA_ALLOCATION_ALIGNMENT) noexcept
+  {
+    upstream.deallocate_sync(p, bytes, alignment);
+  }
+
+  friend constexpr void get_property(ZeroInitInputMr const&,
+                                     cuda::mr::device_accessible) noexcept
+  {
+  }
+
+  [[nodiscard]] bool operator==(ZeroInitInputMr const& o) const noexcept
+  {
+    return upstream == o.upstream;
+  }
+  [[nodiscard]] bool operator!=(ZeroInitInputMr const& o) const noexcept { return !(*this == o); }
+};
+
 struct Rtm500AndSaturationOpsTest : public cudf::test::BaseFixture {
   static void SetUpTestSuite()
   {
@@ -143,6 +205,14 @@ struct Rtm500AndSaturationOpsTest : public cudf::test::BaseFixture {
     cudf::config_default_pinned_memory_resource(cudf::pinned_mr_options{0});
     static rmm::mr::pinned_host_memory_resource direct_pinned_mr{};
     cudf::set_pinned_memory_resource(direct_pinned_mr);
+  }
+
+  static void TearDownTestSuite()
+  {
+#ifdef HAVE_KVIKIO
+    kvikio::CudaPinnedBounceBufferPool::instance().clear();
+    kvikio::CudaPageAlignedPinnedBounceBufferPool::instance().clear();
+#endif
   }
 };
 
@@ -747,6 +817,10 @@ TEST_F(Rtm500AndSaturationOpsTest, KudoDeviceSplitAndMultiFrameZeroCopyAssemble)
   using LCW = cudf::test::lists_column_wrapper<int64_t>;
   auto stream = cudf::get_default_stream();
 
+  auto prev_ref = cudf::get_current_device_resource_ref();
+  ZeroInitInputMr zero_input_mr{prev_ref};
+  auto prev_any = cudf::set_current_device_resource(cuda::mr::device_resource_ref{zero_input_mr});
+
   // Build rich nested schema: INT32 (nullable), DECIMAL64, STRING (nullable), LIST<INT64>, STRUCT<INT32, STRING>
   cudf::test::fixed_width_column_wrapper<int32_t> col_int(
     {999, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100},
@@ -774,6 +848,8 @@ TEST_F(Rtm500AndSaturationOpsTest, KudoDeviceSplitAndMultiFrameZeroCopyAssemble)
   std::vector<bool> st_valids{
     true, true, true, false, true, true, true, false, true, true, true};
   cudf::test::structs_column_wrapper col_struct({st_f0, st_f1}, st_valids.begin());
+  stream.sync();
+  (void)cudf::set_current_device_resource(std::move(prev_any));
 
   // Slice off row 0 so every root column has non-zero offset = 1 (10 logical rows)
   cudf::table_view full_tv{{col_int, col_dec, col_str, col_list, col_struct}};
@@ -802,7 +878,15 @@ TEST_F(Rtm500AndSaturationOpsTest, KudoDeviceSplitAndMultiFrameZeroCopyAssemble)
   std::vector<cudf::device_span<uint8_t const>> frame_spans;
   for (std::size_t p_idx : {3ULL, 1ULL, 0ULL, 4ULL}) {
     auto orig_span = split_res.partition_frame(p_idx);
-    disjoint_allocs.emplace_back(orig_span.data(), orig_span.size(), stream);
+    rmm::device_buffer copy_buf(orig_span.size(), stream);
+    if (orig_span.size() > 0ULL) {
+      ASSERT_EQ(cudaMemsetAsync(copy_buf.data(), 0, orig_span.size(), stream.get()), cudaSuccess);
+      ASSERT_EQ(
+        cudaMemcpyAsync(
+          copy_buf.data(), orig_span.data(), orig_span.size(), cudaMemcpyDeviceToDevice, stream.get()),
+        cudaSuccess);
+    }
+    disjoint_allocs.push_back(std::move(copy_buf));
     frame_spans.emplace_back(
       static_cast<uint8_t const*>(disjoint_allocs.back().data()), disjoint_allocs.back().size());
   }
@@ -823,3 +907,291 @@ TEST_F(Rtm500AndSaturationOpsTest, KudoDeviceSplitAndMultiFrameZeroCopyAssemble)
   auto expected_permuted = cudf::gather(src_tv, gather_map);
   CUDF_TEST_EXPECT_TABLES_EQUIVALENT(expected_permuted->view(), permuted_assembled.view());
 }
+
+TEST_F(Rtm500AndSaturationOpsTest, DenseCoalesce76FilesAndHighFanoutJoinXid13Regression)
+{
+  auto stream = cudf::get_default_stream();
+
+  // 1. Verify bounded >64-segment H2D batch_memcpy_async & parquet::upload with >16 KiB chunks!
+  {
+    constexpr std::size_t kNumRanges = 80ULL;
+    constexpr std::size_t kSegBytes  = 20'480ULL;  // > 16 KiB to exercise general >64-segment path!
+    std::vector<std::byte> host_file(kNumRanges * kSegBytes * 2ULL, std::byte{0});
+    std::vector<cudf_spark::parquet::Page> pages;
+    pages.reserve(kNumRanges * 2ULL);
+    int64_t row_cursor = 0;
+    for (std::size_t i = 0ULL; i < kNumRanges * 2ULL; ++i) {
+      bool const matching = (i % 2ULL == 0ULL);
+      if (matching) {
+        std::memset(host_file.data() + i * kSegBytes, static_cast<int>((i / 2ULL) + 1ULL), kSegBytes);
+      }
+      pages.push_back(cudf_spark::parquet::Page{
+        .offset    = static_cast<int64_t>(i * kSegBytes),
+        .bytes     = static_cast<int64_t>(kSegBytes),
+        .first_row = row_cursor,
+        .min       = matching ? 10 : 1'000,
+        .max       = matching ? 20 : 2'000,
+        .nulls     = 0,
+      });
+      row_cursor += 512;
+    }
+
+    int64_t const eq_target[]{15};
+    cudf_spark::parquet::Plan plan{};
+    plan.build(pages, row_cursor, cudf_spark::parquet::Predicate{cudf_spark::parquet::Op::eq, eq_target});
+    ASSERT_EQ(plan.ranges().size(), kNumRanges);  // 80 non-adjacent ranges (>64)!
+
+    auto non_blocking = cuda::stream{cuda::device_ref{0}};
+    rmm::device_buffer d_packed(plan.bytes(), non_blocking);
+    rmm::device_buffer d_dir(plan.directory().size_bytes(), non_blocking);
+    ASSERT_EQ(
+      cudf_spark::parquet::upload(
+        plan,
+        std::span<std::byte const>{host_file.data(), host_file.size()},
+        0ULL,
+        std::span<std::byte>{static_cast<std::byte*>(d_packed.data()), d_packed.size()},
+        std::span<cudf_spark::parquet::Entry>{
+          static_cast<cudf_spark::parquet::Entry*>(d_dir.data()), plan.directory().size()},
+        non_blocking),
+      cudaSuccess);
+    non_blocking.sync();
+
+    std::vector<uint8_t> check_byte(1, 0U);
+    ASSERT_EQ(cudaMemcpy(check_byte.data(),
+                         static_cast<uint8_t const*>(d_packed.data()) + (kNumRanges - 1ULL) * kSegBytes,
+                         1ULL,
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    EXPECT_EQ(check_byte[0], static_cast<uint8_t>(kNumRanges));
+
+    // Verify >INT32_MAX row count in parquet::Plan::build throws std::overflow_error cleanly
+    std::array<cudf_spark::parquet::Page, 1> huge_page{{
+      {.offset = 0, .bytes = 1'024, .first_row = 0, .min = 0, .max = 100, .nulls = 0},
+    }};
+    EXPECT_THROW(
+      plan.build(huge_page,
+                 static_cast<int64_t>(std::numeric_limits<int32_t>::max()) + 100LL,
+                 cudf_spark::parquet::Predicate{cudf_spark::parquet::Op::eq, eq_target}),
+      std::overflow_error);
+  }
+
+  // 2. Verify dense_key_join::probe_domains immediately aborts without OOB / Xid-13 when duplicate
+  //    build keys exist, and JoinChainExecutor::materialize rejects OOB gather indices!
+  {
+    cudf::test::fixed_width_column_wrapper<int32_t> dup_build_keys{5, 6, 5, 7};
+    cudf::test::fixed_width_column_wrapper<int32_t> dup_build_vals{10, 20, 30, 40};
+    cudf::test::fixed_width_column_wrapper<int32_t> fact_keys{5, 6, 7, 5, 6};
+    rmm::device_buffer lookup_buf(8ULL * sizeof(int32_t), stream);
+    rmm::device_buffer out_col0(5ULL * sizeof(int32_t), stream);
+    rmm::device_buffer out_col1(5ULL * sizeof(int32_t), stream);
+    rmm::device_buffer result_words(2ULL * sizeof(int32_t), stream);
+
+    cudf_spark::dense_key_join dj{};
+    dj.key_count      = 1;
+    dj.column_count   = 2;
+    dj.keys[0].values = cudf::column_view{fact_keys}.data<int32_t>();
+    dj.keys[0].domain = cudf::column_view{dup_build_keys}.data<int32_t>();
+    dj.keys[0].rows   = 4;
+    dj.keys[0].lookup = static_cast<int32_t*>(lookup_buf.data());
+    dj.keys[0].minimum = 5;
+    dj.keys[0].extent  = 3;
+    dj.src[0]         = cudf::column_view{fact_keys}.data<int32_t>();
+    dj.dst[0]         = static_cast<int32_t*>(out_col0.data());
+    dj.dim[0]         = -1;
+    dj.src[1]         = cudf::column_view{dup_build_vals}.data<int32_t>();
+    dj.dst[1]         = static_cast<int32_t*>(out_col1.data());
+    dj.dim[1]         = 0;
+
+    ASSERT_EQ(
+      cudf_spark::probe_domains(dj, 5, static_cast<int32_t*>(result_words.data()), stream),
+      cudaSuccess);
+    int32_t host_res[2]{0, 0};
+    ASSERT_EQ(
+      cudaMemcpy(host_res, result_words.data(), sizeof(host_res), cudaMemcpyDeviceToHost),
+      cudaSuccess);
+    EXPECT_EQ(host_res[0], 1);  // duplicate key flagged
+    EXPECT_EQ(host_res[1], 0);  // probe_kernel safely skipped!
+
+    // Verify JoinChainExecutor::materialize rejects OOB row map instead of triggering Xid-13
+    cudf_spark::LogicalType lt_i32{cudf_spark::LogicalKind::INT32};
+    cudf_spark::BatchView probe_bv{
+      4, {cudf_spark::ColumnHandle::from_flat(lt_i32, cudf::column_view{dup_build_keys})}};
+    cudf_spark::JoinChainExecutor::RowMaps bad_maps;
+    bad_maps.emplace_back(2, stream);
+    int32_t const bad_idx[2]{0, 99};  // 99 >= physical_base_rows (4)!
+    ASSERT_EQ(
+      cudaMemcpyAsync(bad_maps[0].data(), bad_idx, sizeof(bad_idx), cudaMemcpyHostToDevice, stream.get()),
+      cudaSuccess);
+    stream.sync();
+    cudf_spark::JoinChainExecutor jce{};
+    cudf_spark::ExecContext exec_ctx{};
+    EXPECT_THROW((void)jce.materialize(probe_bv, {}, bad_maps, exec_ctx), std::out_of_range);
+  }
+
+  // 3. 76-File Dense-Coalesce (< 8 MiB RLE/dict Parquet -> 4,180,000 decoded rows across 6 cols!)
+  //    + High-Fanout Join + Aggregate through CuCascadeSpillPool & StagePlanExecutor!
+  std::string tmp_tmpl =
+    (std::filesystem::temp_directory_path() / "cudf_spark_76file_xid13_XXXXXX").string();
+  char* created_dir = ::mkdtemp(tmp_tmpl.data());
+  ASSERT_NE(created_dir, nullptr);
+  std::filesystem::path const work_dir{created_dir};
+
+  struct DirCleanup {
+    std::filesystem::path dir;
+    ~DirCleanup()
+    {
+      std::error_code ec{};
+      std::filesystem::remove_all(dir, ec);
+    }
+  } cleanup{work_dir};
+
+  constexpr std::size_t kFileCount  = 76ULL;
+  constexpr int32_t kRowsPerFile    = 55'000;  // 76 * 55,000 = 4,180,000 rows (> 4,140,625)!
+  constexpr int64_t kExpectedRows   = static_cast<int64_t>(kFileCount) * kRowsPerFile;
+
+  // Create 4 distinct RLE/dictionary-friendly 6-column Parquet templates and copy across 76
+  // files so total compressed bytes stay < 8 MiB while expanding to 4,180,000 rows!
+  std::vector<std::string> template_paths(4);
+  for (int32_t t = 0; t < 4; ++t) {
+    std::vector<int32_t> col_key(static_cast<std::size_t>(kRowsPerFile));
+    std::vector<int32_t> col_rle(static_cast<std::size_t>(kRowsPerFile), 100 + t);
+    std::vector<int64_t> col_metric(static_cast<std::size_t>(kRowsPerFile), 1LL);
+    std::vector<double> col_measure(static_cast<std::size_t>(kRowsPerFile), 2.5);
+    std::vector<std::string> col_cat(static_cast<std::size_t>(kRowsPerFile));
+    std::vector<int32_t> col_flag(static_cast<std::size_t>(kRowsPerFile), 7);
+
+    for (int32_t r = 0; r < kRowsPerFile; ++r) {
+      // Constant runs of 2,750 rows compress >50x via Parquet RLE/dictionary!
+      int32_t const bucket                 = (r / 2'750) % 8;
+      col_key[static_cast<std::size_t>(r)] = bucket;
+      col_cat[static_cast<std::size_t>(r)] = (bucket % 2 == 0) ? "SEGMENT_ALPHA" : "SEGMENT_BRAVO";
+    }
+
+    cudf::test::fixed_width_column_wrapper<int32_t> w_k(col_key.begin(), col_key.end());
+    cudf::test::fixed_width_column_wrapper<int32_t> w_r(col_rle.begin(), col_rle.end());
+    cudf::test::fixed_width_column_wrapper<int64_t> w_m(col_metric.begin(), col_metric.end());
+    cudf::test::fixed_width_column_wrapper<double> w_d(col_measure.begin(), col_measure.end());
+    cudf::test::strings_column_wrapper w_c(col_cat.begin(), col_cat.end());
+    cudf::test::fixed_width_column_wrapper<int32_t> w_f(col_flag.begin(), col_flag.end());
+
+    cudf::table_view tv{{w_k, w_r, w_m, w_d, w_c, w_f}};
+    cudf::io::table_input_metadata meta{tv};
+    meta.column_metadata[0].set_name("k");
+    meta.column_metadata[1].set_name("rle_id");
+    meta.column_metadata[2].set_name("metric");
+    meta.column_metadata[3].set_name("measure");
+    meta.column_metadata[4].set_name("category");
+    meta.column_metadata[5].set_name("flag");
+
+    std::string const tpath = (work_dir / ("tmpl_" + std::to_string(t) + ".parquet")).string();
+    auto sink_opts = cudf::io::parquet_writer_options::builder(cudf::io::sink_info{tpath}, tv)
+                       .metadata(std::move(meta))
+                       .compression(cudf::io::compression_type::ZSTD)
+                       .build();
+    cudf::io::write_parquet(sink_opts, stream);
+    template_paths[static_cast<std::size_t>(t)] = tpath;
+  }
+  stream.sync();
+
+  std::vector<std::string> file_paths;
+  file_paths.reserve(kFileCount);
+  std::size_t total_compressed_bytes = 0ULL;
+  for (std::size_t f = 0ULL; f < kFileCount; ++f) {
+    auto const dst = work_dir / ("part_" + std::to_string(f) + ".parquet");
+    std::filesystem::copy_file(template_paths[f % 4ULL], dst);
+    total_compressed_bytes += std::filesystem::file_size(dst);
+    file_paths.push_back(dst.string());
+  }
+
+  // Verify compressed wire footprint < 8 MiB while logical rows = 4,180,000 (> 4.15M)!
+  EXPECT_LT(total_compressed_bytes, 8ULL * kMiB);
+  ASSERT_EQ(file_paths.size(), 76ULL);
+
+  // Build duplicate-key (fanout = 3x -> 12,540,000 joined rows!) dimension table for keys 0..7
+  std::vector<int32_t> b_keys;
+  std::vector<int64_t> b_weights;
+  for (int32_t k = 0; k < 8; ++k) {
+    for (int32_t rep = 0; rep < 3; ++rep) {
+      b_keys.push_back(k);
+      b_weights.push_back(10LL);
+    }
+  }
+  cudf::test::fixed_width_column_wrapper<int32_t> w_bkeys(b_keys.begin(), b_keys.end());
+  cudf::test::fixed_width_column_wrapper<int64_t> w_bweights(b_weights.begin(), b_weights.end());
+  cudf::table_view build_tv{{w_bkeys, w_bweights}};
+
+  // Construct StagePlan: PARQUET_SCAN (76 files, 6 cols) -> HASH_JOIN (3x fanout = 12.54M rows!)
+  // -> AGGREGATE (GROUP BY k, SUM(metric), SUM(b_weight))
+  auto scan_node           = std::make_shared<cudf_spark::StagePlanNode>();
+  scan_node->kind          = cudf_spark::StagePlanNodeKind::PARQUET_SCAN;
+  scan_node->parquet_paths = file_paths;
+
+  auto build_node        = std::make_shared<cudf_spark::StagePlanNode>();
+  build_node->kind       = cudf_spark::StagePlanNodeKind::TABLE_INPUT;
+  build_node->input_slot = 0;
+
+  auto join_node               = std::make_shared<cudf_spark::StagePlanNode>();
+  join_node->kind              = cudf_spark::StagePlanNodeKind::HASH_JOIN;
+  join_node->join_kind         = cudf_spark::OutOfCoreJoinKind::INNER;
+  join_node->left_keys         = {0};
+  join_node->right_keys        = {0};
+  join_node->allow_dense_lut   = true;  // duplicate build keys must cleanly fall back without Xid-13!
+  join_node->inputs            = {scan_node, build_node};
+
+  cudf_spark::StagePlanNode agg_root{};
+  agg_root.kind       = cudf_spark::StagePlanNodeKind::AGGREGATE;
+  agg_root.group_keys = {0};
+  agg_root.aggregates = {
+    {cudf_spark::OutOfCoreAggKind::COUNT_ALL, 2},
+    {cudf_spark::OutOfCoreAggKind::SUM, 7},
+  };
+  agg_root.inputs = {join_node};
+
+  std::filesystem::path const spill_dir = work_dir / "spill";
+  std::filesystem::create_directories(spill_dir);
+  cudf_spark::CuCascadePoolConfig pool_cfg{};
+  pool_cfg.device_id          = 0;
+  pool_cfg.gpu_capacity_bytes = 512ULL * kMiB;
+  pool_cfg.host_capacity_bytes = 512ULL * kMiB;
+  pool_cfg.disk_capacity_bytes = 1'024ULL * kMiB;
+  pool_cfg.concurrent_slots   = 2;
+  pool_cfg.spill_directory    = spill_dir.string();
+
+  cudf_spark::CuCascadeSpillPool spill_pool{pool_cfg};
+  cudf_spark::ExecContext exec_ctx{};
+  std::array<cudf::table_view, 1> ext_inputs{build_tv};
+
+  auto stage_res =
+    cudf_spark::StagePlanExecutor::execute(agg_root, ext_inputs, exec_ctx, &spill_pool, 128ULL * kMiB);
+  ASSERT_NE(stage_res.output_table, nullptr);
+  EXPECT_EQ(stage_res.metrics.rows_in,
+            static_cast<uint64_t>(kExpectedRows) + static_cast<uint64_t>(build_tv.num_rows()));
+  ASSERT_EQ(stage_res.output_table->num_rows(), 8);
+
+  auto sorted_agg = sort_table_lexicographic(stage_res.output_table->view());
+  std::vector<int64_t> counts_host(8);
+  std::vector<int64_t> sums_host(8);
+  ASSERT_EQ(cudaMemcpy(counts_host.data(),
+                       sorted_agg->view().column(1).data<int64_t>(),
+                       8ULL * sizeof(int64_t),
+                       cudaMemcpyDeviceToHost),
+            cudaSuccess);
+  ASSERT_EQ(cudaMemcpy(sums_host.data(),
+                       sorted_agg->view().column(2).data<int64_t>(),
+                       8ULL * sizeof(int64_t),
+                       cudaMemcpyDeviceToHost),
+            cudaSuccess);
+
+  int64_t const total_joined_rows =
+    std::accumulate(counts_host.begin(), counts_host.end(), int64_t{0});
+  int64_t const total_weight_sum =
+    std::accumulate(sums_host.begin(), sums_host.end(), int64_t{0});
+  EXPECT_EQ(total_joined_rows, kExpectedRows * 3LL);     // 12,540,000 joined rows!
+  EXPECT_EQ(total_weight_sum, kExpectedRows * 3LL * 10LL);
+
+  auto const snapshot = spill_pool.snapshot();
+  EXPECT_EQ(snapshot.live_batches, 0ULL);
+  EXPECT_EQ(snapshot.active_reservations, 0ULL);
+  EXPECT_EQ(snapshot.disk_charged, 0ULL);
+}
+

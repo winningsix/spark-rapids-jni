@@ -104,6 +104,9 @@ class Plan {
         (pages.empty() != (total_rows == 0)) || (!pages.empty() && pages.front().first_row != 0)) {
       throw std::invalid_argument("invalid page count or first row");
     }
+    if (total_rows > std::numeric_limits<int32_t>::max()) {
+      throw std::overflow_error("coalesced Parquet page plan exceeds 32-bit cuDF row limit");
+    }
 
     directory_.reserve(pages.size());
     int64_t prev_end = 0;

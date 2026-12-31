@@ -1632,6 +1632,8 @@ std::unique_ptr<cudf::column> hybrid_bloom_expand_mask(cudf::column_view const& 
   auto temp_mr = cudf::get_current_device_resource_ref();
   rmm::device_uvector<int32_t> d_flags(static_cast<std::size_t>(n) + 1ULL, stream, temp_mr);
   rmm::device_uvector<int32_t> d_prefix(static_cast<std::size_t>(n) + 1ULL, stream, temp_mr);
+  JNI_CUDA_TRY(
+    cudaMemsetAsync(d_prefix.data(), 0, d_prefix.size() * sizeof(int32_t), stream.get()));
 
   int32_t const flag_grid = (n + 1 + 255) / 256;
   mask_to_flags_kernel<<<flag_grid, 256, 0, stream.get()>>>(

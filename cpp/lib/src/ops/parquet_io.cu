@@ -39,9 +39,10 @@ template <typename Offset>
 __global__ void build_views(cudf::string_view* out, char const* chars, Offset const* offsets,
                             size_type n)
 {
-  auto i = static_cast<size_type>(blockIdx.x * blockDim.x + threadIdx.x);
-  if (i < n)
-    out[i] = cudf::string_view(chars ? chars + offsets[i] : nullptr, offsets[i + 1] - offsets[i]);
+  int64_t const i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < static_cast<int64_t>(n))
+    out[i] = cudf::string_view(chars ? chars + offsets[i] : nullptr,
+                               static_cast<size_type>(offsets[i + 1] - offsets[i]));
 }
 
 void set_payload(ParquetScanResult& result, std::span<ParquetField const> fields,
@@ -135,7 +136,8 @@ ParquetScanResult HybridParquetScan::read(std::string const& path,
   }
   result.candidate_rows = reader.total_rows_in_row_groups(groups);
   CUDF_EXPECTS(result.candidate_rows <= std::numeric_limits<size_type>::max(),
-               "Scan exceeds batch limit");
+               "Scan exceeds batch limit",
+               std::overflow_error);
   auto index = reader.page_index_byte_range();
   if (!index.is_empty()) {
     auto bytes = pq::fetch_page_index_to_host(*src, index);
