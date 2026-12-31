@@ -350,6 +350,7 @@ add_library(
   src/NativeFileSourceJni.cpp
   src/NativeParquetJni.cpp
   src/NativePipelineOpsJni.cpp
+  src/NativeStageExecutorJni.cpp
   src/NativeSubstraitExprJni.cpp
   src/NumberConverterJni.cpp
   src/PageablePoolJni.cpp
@@ -498,6 +499,7 @@ if(HIDE_PRIVATE_CUDA_SYMBOLS)
             "LINKER:--exclude-libs,libnvptxcompiler_static.a"
             "LINKER:--exclude-libs,libnvJitLink_static.a"
             "LINKER:--exclude-libs,libnvcomp_static.a"
+            "LINKER:--exclude-libs,libnvidia-ml"
   )
 endif()
 rapids_cuda_set_runtime(cudf_spark_jni USE_STATIC ON)
@@ -530,7 +532,9 @@ if(CUDF_SPARK_JNI_BUILD_TESTS AND OPS_CUDF_JAVA_CLASSPATH)
     "${CMAKE_CURRENT_SOURCE_DIR}/../java/${_ops_package}/NativePipelineOps.java"
     "${CMAKE_CURRENT_SOURCE_DIR}/../../test/java/${_ops_package}/NativePipelineOpsSmoke.java"
     "${CMAKE_CURRENT_SOURCE_DIR}/../java/${_ops_package}/NativeElasticRuntime.java"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../../test/java/${_ops_package}/NativeElasticRuntimeSmoke.java")
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../test/java/${_ops_package}/NativeElasticRuntimeSmoke.java"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../java/${_ops_package}/NativeStageExecutor.java"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../test/java/${_ops_package}/NativeStageExecutorSmoke.java")
   add_custom_command(OUTPUT "${_ops_classes}/${_ops_package}/NativePipelineOpsSmoke.class"
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${_ops_classes}"
     COMMAND "${Java_JAVAC_EXECUTABLE}" -cp "${OPS_CUDF_JAVA_CLASSPATH}"
@@ -565,6 +569,11 @@ if(CUDF_SPARK_JNI_BUILD_TESTS AND OPS_CUDF_JAVA_CLASSPATH)
             "-Dai.rapids.cudf.lib-native-dir=${_ops_lib_dir}"
             -cp "${_ops_classes}:${OPS_CUDF_JAVA_CLASSPATH}"
             com.nvidia.spark.rapids.jni.NativeElasticRuntimeSmoke)
+  add_test(NAME STAGE_EXECUTOR_JNI
+    COMMAND "${Java_JAVA_EXECUTABLE}" -ea -Xcheck:jni
+            "-Dai.rapids.cudf.lib-native-dir=${_ops_lib_dir}"
+            -cp "${_ops_classes}:${OPS_CUDF_JAVA_CLASSPATH}"
+            com.nvidia.spark.rapids.jni.NativeStageExecutorSmoke)
 endif()
 
 # ##################################################################################################

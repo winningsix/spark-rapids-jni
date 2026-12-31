@@ -42,12 +42,17 @@ project(CUDF_SPARK_LIB VERSION 27.02.00 LANGUAGES CXX CUDA)
 set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 
 option(CUDF_USE_PER_THREAD_DEFAULT_STREAM "Build with per-thread default stream" ON)
+option(CUDF_SPARK_ENABLE_CUCASCADE "Enable NVIDIA/cuCascade 3-tier memory & disk spill" ON)
 option(BUILD_TESTS "Configure CMake to build tests" OFF)
 option(HIDE_PRIVATE_CUDA_SYMBOLS "Hide private symbols from static CUDA compiler libraries" ON)
 option(CUDF_SPARK_LIB_INSTALL "Install cudf_spark_lib targets, headers, and CMake package"
        ${CUDF_SPARK_LIB_IS_TOP_LEVEL})
 set(CUDF_SPARK_LIB_BUILD_SHARED "AUTO" CACHE STRING
     "Build cudf_spark_lib as a shared library (AUTO, ON, OFF)")
+set(CUCASCADE_ROOT "$ENV{CUCASCADE_ROOT}" CACHE PATH
+    "Optional path to NVIDIA/cuCascade source or install directory")
+set(CUCASCADE_SOURCE_DIR "" CACHE PATH
+    "Optional local source directory override for NVIDIA/cuCascade")
 set(RMM_LOGGING_LEVEL "INFO" CACHE STRING "Choose the logging level.")
 
 rapids_find_package(CUDAToolkit REQUIRED)
@@ -138,6 +143,147 @@ if(NOT TARGET cudf_spark::internal_support)
     "$<BUILD_INTERFACE:${CUDF_SPARK_LIB_SOURCE_DIR}/internal/support>")
 endif()
 
+if(CUDF_SPARK_ENABLE_CUCASCADE)
+  find_package(Threads REQUIRED)
+  find_package(OpenSSL REQUIRED)
+  find_package(PkgConfig REQUIRED)
+  pkg_check_modules(_cudf_spark_uring_probe QUIET liburing)
+  if(NOT _cudf_spark_uring_probe_FOUND)
+    include(FetchContent)
+    set(_liburing_prefix "${CMAKE_CURRENT_BINARY_DIR}/_deps/liburing-install")
+    if(NOT EXISTS "${_liburing_prefix}/lib/pkgconfig/liburing.pc")
+      FetchContent_Declare(
+        cudf_spark_liburing
+        GIT_REPOSITORY https://github.com/axboe/liburing.git
+        GIT_TAG liburing-2.6
+        EXCLUDE_FROM_ALL
+      )
+      FetchContent_GetProperties(cudf_spark_liburing)
+      if(NOT cudf_spark_liburing_POPULATED)
+        FetchContent_MakeAvailable(cudf_spark_liburing)
+      endif()
+      execute_process(
+        COMMAND "${CMAKE_COMMAND}" -E env "CFLAGS=-O3 -fPIC"
+                ./configure "--prefix=${_liburing_prefix}"
+        WORKING_DIRECTORY "${cudf_spark_liburing_SOURCE_DIR}"
+        RESULT_VARIABLE _uring_cfg_rc
+      )
+      if(NOT _uring_cfg_rc EQUAL 0)
+        message(FATAL_ERROR "Failed to configure bundled static liburing (${_uring_cfg_rc})")
+      endif()
+      execute_process(
+        COMMAND "${CMAKE_COMMAND}" -E env "CFLAGS=-O3 -fPIC"
+                make -j8 install
+        WORKING_DIRECTORY "${cudf_spark_liburing_SOURCE_DIR}"
+        RESULT_VARIABLE _uring_make_rc
+      )
+      if(NOT _uring_make_rc EQUAL 0)
+        message(FATAL_ERROR "Failed to build bundled static liburing (${_uring_make_rc})")
+      endif()
+      file(GLOB _uring_shared_libs "${_liburing_prefix}/lib/liburing*.so*")
+      if(_uring_shared_libs)
+        file(REMOVE ${_uring_shared_libs})
+      endif()
+    endif()
+    if(DEFINED ENV{PKG_CONFIG_PATH} AND NOT "$ENV{PKG_CONFIG_PATH}" STREQUAL "")
+      set(ENV{PKG_CONFIG_PATH} "${_liburing_prefix}/lib/pkgconfig:$ENV{PKG_CONFIG_PATH}")
+    else()
+      set(ENV{PKG_CONFIG_PATH} "${_liburing_prefix}/lib/pkgconfig")
+    endif()
+  endif()
+
+  if(NOT TARGET rmm::rmm)
+    find_package(rmm QUIET CONFIG)
+    if(NOT TARGET rmm::rmm)
+      add_library(rmm::rmm INTERFACE IMPORTED)
+      target_link_libraries(rmm::rmm INTERFACE cudf::cudf)
+    endif()
+  endif()
+
+  set(_cucascade_local_src "")
+  if(CUCASCADE_SOURCE_DIR AND EXISTS "${CUCASCADE_SOURCE_DIR}/CMakeLists.txt")
+    set(_cucascade_local_src "${CUCASCADE_SOURCE_DIR}")
+  elseif(CUCASCADE_ROOT AND EXISTS "${CUCASCADE_ROOT}/CMakeLists.txt")
+    set(_cucascade_local_src "${CUCASCADE_ROOT}")
+  endif()
+
+  set(CUCASCADE_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+  set(CUCASCADE_BUILD_BENCHMARKS OFF CACHE BOOL "" FORCE)
+  set(CUCASCADE_BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+  set(CUCASCADE_BUILD_STATIC_LIBS ON CACHE BOOL "" FORCE)
+  set(CUCASCADE_BUILD_CUDF ON CACHE BOOL "" FORCE)
+  set(CUCASCADE_BUILD_IO ON CACHE BOOL "" FORCE)
+  set(CUCASCADE_TOPOLOGY_ONLY OFF CACHE BOOL "" FORCE)
+
+  if(_cucascade_local_src)
+    CPMFindPackage(
+      NAME cuCascade
+      SOURCE_DIR "${_cucascade_local_src}"
+      EXCLUDE_FROM_ALL YES
+    )
+  else()
+    CPMFindPackage(
+      NAME cuCascade
+      GIT_REPOSITORY https://github.com/NVIDIA/cuCascade.git
+      GIT_TAG main
+      EXCLUDE_FROM_ALL YES
+    )
+  endif()
+
+  if(OpenSSL_VERSION VERSION_LESS "3.3.0")
+    set(_cucascade_ossl_compat "${CMAKE_CURRENT_BINARY_DIR}/cucascade_openssl_compat.hpp")
+    file(WRITE "${_cucascade_ossl_compat}" [=[
+#pragma once
+#include <openssl/opensslv.h>
+#if OPENSSL_VERSION_NUMBER < 0x30300000L
+#include <openssl/ssl.h>
+#include <openssl/x509_vfy.h>
+#include <ctime>
+inline std::time_t SSL_SESSION_get_time_ex(SSL_SESSION const* s) noexcept
+{
+  return static_cast<std::time_t>(SSL_SESSION_get_time(s));
+}
+inline STACK_OF(X509_OBJECT)* X509_STORE_get1_objects(X509_STORE* store) noexcept
+{
+  if (store == nullptr || !X509_STORE_lock(store)) { return nullptr; }
+  STACK_OF(X509_OBJECT)* src = X509_STORE_get0_objects(store);
+  int const count = src != nullptr ? sk_X509_OBJECT_num(src) : 0;
+  STACK_OF(X509_OBJECT)* dst = sk_X509_OBJECT_new_reserve(nullptr, count);
+  if (dst != nullptr) {
+    for (int i = 0; i < count; ++i) {
+      X509_OBJECT* obj = sk_X509_OBJECT_value(src, i);
+      if (!X509_OBJECT_up_ref_count(obj) || sk_X509_OBJECT_push(dst, obj) <= 0) {
+        sk_X509_OBJECT_pop_free(dst, X509_OBJECT_free);
+        dst = nullptr;
+        break;
+      }
+    }
+  }
+  X509_STORE_unlock(store);
+  return dst;
+}
+#endif
+]=])
+    target_compile_options(
+      cucascade_io_objects
+      PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:-include${_cucascade_ossl_compat}>"
+    )
+  endif()
+
+  if(CUDF_USE_PER_THREAD_DEFAULT_STREAM)
+    foreach(_cc_tgt IN ITEMS cucascade_objects cucascade_io_objects cucascade_cudf_objects)
+      if(TARGET ${_cc_tgt})
+        target_compile_definitions(
+          ${_cc_tgt} PRIVATE CUDA_API_PER_THREAD_DEFAULT_STREAM CUDF_USE_PER_THREAD_DEFAULT_STREAM
+        )
+      endif()
+    endforeach()
+  endif()
+
+  pkg_check_modules(CUDF_SPARK_LIBURING REQUIRED liburing)
+  set(_cucascade_uring_libs ${CUDF_SPARK_LIBURING_LINK_LIBRARIES})
+endif()
+
 get_target_property(CUDF_CXX_FLAGS cudf::cudf CUDF_CXX_FLAGS)
 get_target_property(CUDF_CUDA_FLAGS cudf::cudf CUDF_CUDA_FLAGS)
 get_target_property(CUDF_CXX_DEFINITIONS cudf::cudf CUDF_CXX_DEFINITIONS)
@@ -202,12 +348,17 @@ add_library(
   src/ops/io_parquet.cu
   src/ops/join_chain.cu
   src/ops/join_chain_executor.cu
+  src/ops/nested_parquet_sink.cu
   src/ops/parquet_io.cu
   src/ops/parquet_sink.cpp
+  src/ops/partial_rank.cu
   src/ops/partial_stage.cu
   src/ops/push_concat_slab.cpp
   src/ops/shuffle_router.cu
   src/ops/subgraph_executor.cu
+  src/plan/stage_plan_executor.cpp
+  src/spill/cucascade_pool.cpp
+  src/spill/out_of_core_ops.cpp
   src/strings/strings.cu
   src/arithmetic/decimal_utils.cu
   src/cast/checked.cu
@@ -274,13 +425,18 @@ target_sources(
            "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/ops/io_parquet.hpp"
            "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/ops/join_chain.hpp"
            "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/ops/join_chain_executor.hpp"
+           "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/ops/nested_parquet_sink.hpp"
            "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/ops/parquet_io.hpp"
+           "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/ops/partial_rank.hpp"
            "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/ops/partial_stage.hpp"
            "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/ops/push_concat_slab.hpp"
            "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/ops/shuffle_router.hpp"
            "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/ops/subgraph_executor.hpp"
            "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/parquet_page_coalesce.hpp"
            "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/parquet_page_upload.hpp"
+           "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/plan/stage_plan_ir.hpp"
+           "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/spill/cucascade_pool.hpp"
+           "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/spill/out_of_core_ops.hpp"
            "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/streaming_pre_agg.hpp"
            "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/strings.hpp"
            "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/decimal_utils.hpp"
@@ -335,6 +491,38 @@ target_link_libraries(
   PRIVATE "$<BUILD_LOCAL_INTERFACE:cudf_spark::nvtx>"
           "$<BUILD_LOCAL_INTERFACE:cudf_spark::internal_support>"
 )
+
+if(CUDF_SPARK_ENABLE_CUCASCADE)
+  target_sources(
+    cudf_spark_lib
+    PRIVATE $<TARGET_OBJECTS:cucascade_topology_discovery_objects>
+            $<TARGET_OBJECTS:cucascade_objects>
+            $<TARGET_OBJECTS:cucascade_io_objects>
+            $<TARGET_OBJECTS:cucascade_cudf_objects>
+  )
+  target_include_directories(
+    cudf_spark_lib SYSTEM
+    PRIVATE "${cuCascade_SOURCE_DIR}/include"
+  )
+  target_compile_definitions(
+    cudf_spark_lib
+    PRIVATE CUDF_SPARK_HAS_CUCASCADE=1
+            CUCASCADE_MIN_LOG_LEVEL=${CUCASCADE_MIN_LOG_LEVEL}
+  )
+  target_link_libraries(
+    cudf_spark_lib
+    PRIVATE Threads::Threads
+            OpenSSL::SSL
+            OpenSSL::Crypto
+            CUDA::nvml_static
+            CUDA::cudart_static
+            ${CMAKE_DL_LIBS}
+            ${_cucascade_uring_libs}
+  )
+  if(_cudf_spark_lib_type STREQUAL "SHARED")
+    target_link_options(cudf_spark_lib PRIVATE "LINKER:--exclude-libs,libnvidia-ml")
+  endif()
+endif()
 
 if(_cudf_spark_lib_type STREQUAL "SHARED")
   if(HIDE_PRIVATE_CUDA_SYMBOLS)

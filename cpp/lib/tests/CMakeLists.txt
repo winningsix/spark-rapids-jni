@@ -109,6 +109,23 @@ ConfigureNativeTest(OPS_STATEFUL PUBLIC_HEADERS_ONLY ops_stateful.cpp)
 ConfigureNativeTest(ELASTIC_RUNTIME_TEST PUBLIC_HEADERS_ONLY elastic_runtime.cpp)
 ConfigureNativeTest(STREAMING_PRIMITIVES PUBLIC_HEADERS_ONLY streaming_primitives.cpp)
 ConfigureNativeTest(PUSH_CONCAT_SLAB PUBLIC_HEADERS_ONLY push_concat_slab.cpp)
+ConfigureNativeTest(CUCASCADE_SPILL_OPS PUBLIC_HEADERS_ONLY cucascade_spill_ops.cpp)
+ConfigureNativeTest(STAGE_PLAN_EXECUTOR PUBLIC_HEADERS_ONLY stage_plan_executor.cpp)
+target_link_options(
+  CUCASCADE_SPILL_OPS
+  PRIVATE "LINKER:--wrap=cudaMemcpyBatchAsync" "LINKER:--wrap=cudaMemcpyBatchAsync_ptsz"
+)
+target_link_options(
+  STAGE_PLAN_EXECUTOR
+  PRIVATE "LINKER:--wrap=cudaMemcpyBatchAsync" "LINKER:--wrap=cudaMemcpyBatchAsync_ptsz"
+)
+if(TARGET kvikio::kvikio)
+  if(CUFILE_INCLUDE_DIR)
+    target_include_directories(STAGE_PLAN_EXECUTOR SYSTEM PRIVATE "${CUFILE_INCLUDE_DIR}")
+  endif()
+  target_link_libraries(STAGE_PLAN_EXECUTOR PRIVATE kvikio::kvikio)
+  target_compile_definitions(STAGE_PLAN_EXECUTOR PRIVATE HAVE_KVIKIO)
+endif()
 
 set(_ops_bloom "${CUDF_DIR}/python/cudf/cudf/tests/data/parquet/")
 if(EXISTS "${_ops_bloom}data_index_bloom_encoding_with_length.parquet"
