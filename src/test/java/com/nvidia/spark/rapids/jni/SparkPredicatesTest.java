@@ -55,7 +55,7 @@ public class SparkPredicatesTest {
          ColumnVector coal = SparkPredicates.binaryOp(
              values, fallback, true, SparkPredicates.BinaryOp.COALESCE);
          ColumnVector expShl = ColumnVector.fromBoxedInts(2, -16, null, 64);
-         ColumnVector expUshr = ColumnVector.fromBoxedInts(0, 0x7fffffff, null, 4);
+         ColumnVector expUshr = ColumnVector.fromBoxedInts(0, (-8) >>> 1, null, 4);
          ColumnVector expCoal = ColumnVector.fromInts(1, -8, 99, 16)) {
       assertColumnsAreEqual(expShl, shl);
       assertColumnsAreEqual(expUshr, ushr);
