@@ -15,6 +15,7 @@
  */
 
 #include "cudf_jni_apis.hpp"
+#include "exception_with_row_index_jni.hpp"
 
 #include <cudf_spark/decimal_utils.hpp>
 
@@ -137,6 +138,20 @@ JNIEXPORT jlongArray JNICALL Java_com_nvidia_spark_rapids_jni_DecimalUtils_float
     return output.get_jArray();
   }
   JNI_CATCH(env, 0);
+}
+
+JNIEXPORT jlong JNICALL Java_com_nvidia_spark_rapids_jni_DecimalUtils_makeDecimal(
+  JNIEnv* env, jclass, jlong j_input, jint precision, jint scale, jboolean null_on_overflow)
+{
+  JNI_NULL_CHECK(env, j_input, "input is null", 0);
+  JNI_TRY
+  {
+    cudf::jni::auto_set_device(env);
+    auto const input = std::bit_cast<cudf::column_view const*>(j_input);
+    return cudf::jni::release_as_jlong(cudf_spark_jni::make_decimal(
+      *input, static_cast<int32_t>(precision), static_cast<int32_t>(scale), static_cast<bool>(null_on_overflow)));
+  }
+  CATCH_EXCEPTION_WITH_ROW_INDEX(env, 0);
 }
 
 }  // extern "C"

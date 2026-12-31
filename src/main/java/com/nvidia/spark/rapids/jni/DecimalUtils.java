@@ -217,6 +217,21 @@ public class DecimalUtils {
     return new CastFloatToDecimalResult(new ColumnVector(result[0]), result[1]);
   }
 
+  /**
+   * Construct Spark decimals from unscaled INT64 values in a single GPU pass, preserving nulls.
+   *
+   * @param input Unscaled INT64 column
+   * @param precision Decimal precision in [1, 38]
+   * @param scale Spark decimal scale (greater than Integer.MIN_VALUE and at most precision)
+   * @param nullOnOverflow If true, replace out-of-range values with null; otherwise throw
+   *                       ExceptionWithRowIndex at the first overflowing row
+   * @return DECIMAL32 (precision <= 9), DECIMAL64 (precision <= 18), or DECIMAL128 column
+   */
+  public static ColumnVector makeDecimal(ColumnView input, int precision, int scale,
+                                         boolean nullOnOverflow) {
+    return new ColumnVector(makeDecimal(input.getNativeView(), precision, scale, nullOnOverflow));
+  }
+
   private static native long[] multiply128(long viewA, long viewB, int productScale, boolean interimCast);
 
   private static native long[] divide128(long viewA, long viewB, int quotientScale, boolean isIntegerDivide);
@@ -228,4 +243,6 @@ public class DecimalUtils {
   private static native long[] subtract128(long viewA, long viewB, int targetScale);
 
   private static native long[] floatingPointToDecimal(long inputHandle, int outputTypeId, int precision, int scale);
+
+  private static native long makeDecimal(long inputHandle, int precision, int scale, boolean nullOnOverflow);
 }

@@ -328,6 +328,7 @@ add_library(
   src/DateTimeUtilsJni.cpp
   src/DecimalUtilsJni.cpp
   src/DeviceAttrJni.cpp
+  src/DictionaryStringsJni.cpp
   src/GpuTimeZoneDBJni.cpp
   src/HistogramJni.cpp
   src/HostBufferCopyJni.cpp
@@ -342,6 +343,7 @@ add_library(
   src/MapZipWithUtilsJNI.cpp
   src/MemoryUtilsJni.cpp
   src/JoinPrimitivesJni.cpp
+  src/NativeElasticRuntimeJni.cpp
   src/NativeFileSourceJni.cpp
   src/NativeParquetJni.cpp
   src/NumberConverterJni.cpp
@@ -351,6 +353,7 @@ add_library(
   src/RangeSequenceJni.cpp
   src/RegexRewriteUtilsJni.cpp
   src/RowConversionJni.cpp
+  src/SparkPredicatesJni.cpp
   src/SparkResourceAdaptorJni.cpp
   src/StringUtilsJni.cpp
   src/SubStringIndexJni.cpp

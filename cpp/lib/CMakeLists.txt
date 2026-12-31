@@ -181,13 +181,22 @@ endif()
 
 add_library(
   cudf_spark_lib ${_cudf_spark_lib_type}
+  src/agg/streaming_pre_agg.cu
   src/arithmetic/decimal_utils.cu
   src/arithmetic/multiply.cu
   src/arithmetic/round_float.cu
+  src/codec/column_codecs.cu
   src/conditionals/case_when.cu
+  src/join/dense_key_join.cu
   src/json/get_json_object.cu
   src/json/json_path.cpp
+  src/ops/push_concat_slab.cpp
+  src/parquet/parquet_page_coalesce.cu
   src/predicates/spark_predicates.cu
+  src/runtime/device_calibrator.cu
+  src/runtime/elastic_lifecycle.cpp
+  src/runtime/offload_cost_model.cpp
+  src/runtime/stream_dma.cu
   src/strings/dictionary_strings.cu
   src/utilities/cuda_memcpy.cu
   src/utilities/exception_with_row_index_utilities.cu
@@ -201,15 +210,28 @@ target_sources(
          BASE_DIRS "${CUDF_SPARK_LIB_SOURCE_DIR}/include"
          FILES
            "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/case_when.hpp"
+           "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/column_codecs.hpp"
+           "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/data/logical_type.hpp"
            "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/decimal_utils.hpp"
+           "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/dense_key_join.hpp"
            "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/dictionary_strings.hpp"
            "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/exception_with_row_index.hpp"
            "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/exception_with_row_index_utilities.hpp"
            "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/get_json_object.hpp"
            "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/json_path.hpp"
+           "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/memory_estimator.hpp"
            "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/multiply.hpp"
+           "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/ops/push_concat_slab.hpp"
+           "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/parquet_page_coalesce.hpp"
+           "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/parquet_page_upload.hpp"
            "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/predicates.hpp"
            "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/round_float.hpp"
+           "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/runtime/device_calibrator.hpp"
+           "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/runtime/elastic_lifecycle.hpp"
+           "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/runtime/exec_context.hpp"
+           "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/runtime/offload_cost_model.hpp"
+           "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/runtime/stream_dma.hpp"
+           "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/streaming_pre_agg.hpp"
 )
 
 set_target_properties(
@@ -244,6 +266,7 @@ target_link_libraries(
          "$<LINK_ONLY:$<TARGET_NAME_IF_EXISTS:zstd::libzstd_static>>"
   PRIVATE "$<BUILD_LOCAL_INTERFACE:cudf_spark::nvtx>"
           "$<BUILD_LOCAL_INTERFACE:cudf_spark::internal_support>"
+          ${CMAKE_DL_LIBS}
 )
 
 if(_cudf_spark_lib_type STREQUAL "SHARED")

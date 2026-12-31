@@ -65,6 +65,10 @@ ConfigureNativeTest(EXCEPTION_WITH_ROW_INDEX PUBLIC_HEADERS_ONLY exception_with_
 ConfigureNativeTest(DEFINITIONS definitions.cu)
 ConfigureNativeTest(UTILITIES utilities.cpp)
 ConfigureNativeTest(DECIMAL_UTILS PUBLIC_HEADERS_ONLY decimal_utils.cpp)
+ConfigureNativeTest(ELASTIC_RUNTIME_TEST PUBLIC_HEADERS_ONLY elastic_runtime.cpp)
+ConfigureNativeTest(STREAM_DMA PUBLIC_HEADERS_ONLY stream_dma.cpp)
+ConfigureNativeTest(PUSH_CONCAT_SLAB PUBLIC_HEADERS_ONLY push_concat_slab.cpp)
+ConfigureNativeTest(STREAMING_PRIMITIVES PUBLIC_HEADERS_ONLY streaming_primitives.cpp)
 find_program(
   CUDF_SPARK_COMPUTE_SANITIZER
   NAMES compute-sanitizer

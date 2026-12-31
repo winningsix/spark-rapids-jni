@@ -150,6 +150,16 @@ public class Arithmetic {
   }
 
   /**
+   * Rounds all values in a column with optional ANSI integral overflow checks and optional
+   * in-kernel floating-point negative-zero normalization to {@code +0.0}.
+   */
+  public static ColumnVector round(ColumnView input, int decimalPlaces, RoundMode mode,
+      boolean isAnsiMode, boolean normalizeNegativeZero) {
+    return new ColumnVector(roundWithZeroPolicy(
+        input.getNativeView(), decimalPlaces, mode.nativeId, isAnsiMode, normalizeNegativeZero));
+  }
+
+  /**
    * Rounds all the values in a column with decimal places = 0. Default number of decimal places
    * to round to is 0.
    *
@@ -191,4 +201,7 @@ public class Arithmetic {
 
   private static native long round(long nativeHandle, int decimalPlaces, int roundingMethod,
       boolean isAnsiMode);
+
+  private static native long roundWithZeroPolicy(long nativeHandle, int decimalPlaces,
+      int roundingMethod, boolean isAnsiMode, boolean normalizeNegativeZero);
 }

@@ -102,6 +102,9 @@ create_compile_commands_symlink() {
   ln -sf "$compile_commands_file" "$compile_commands_link"
 }
 
+if [[ "${REUSE_PREBUILT_CUDF:-false}" == "true" ]]; then
+  echo "Reusing prebuilt libcudf ($LIBCUDF_INSTALL_PATH) and libcudfjni ($LIBCUDFJNI_BUILD_PATH)"
+else
 #
 # libcudf build
 #
@@ -163,6 +166,7 @@ create_compile_commands_symlink "$LIBCUDFJNI_BUILD_PATH" "$CUDF_PATH/java/src/ma
 
 echo "Building cudfjni native libs"
 cmake --build "$LIBCUDFJNI_BUILD_PATH" "-j$CPP_PARALLEL_LEVEL"
+fi
 
 #
 # sparkjni build

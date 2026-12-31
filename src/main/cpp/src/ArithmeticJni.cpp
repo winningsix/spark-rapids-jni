@@ -84,4 +84,28 @@ JNIEXPORT jlong JNICALL Java_com_nvidia_spark_rapids_jni_Arithmetic_round(JNIEnv
   // throw ExceptionWithRowIndex if an exception occurs if in ansi mode
   CATCH_EXCEPTION_WITH_ROW_INDEX(env, 0);
 }
+
+JNIEXPORT jlong JNICALL Java_com_nvidia_spark_rapids_jni_Arithmetic_roundWithZeroPolicy(
+  JNIEnv* env,
+  jclass,
+  jlong input_ptr,
+  jint decimal_places,
+  jint rounding_method,
+  jboolean is_ansi_mode,
+  jboolean normalize_negative_zero)
+{
+  JNI_NULL_CHECK(env, input_ptr, "input is null", 0);
+  JNI_TRY
+  {
+    cudf::jni::auto_set_device(env);
+    auto const* input            = std::bit_cast<cudf::column_view const*>(input_ptr);
+    cudf::rounding_method method = static_cast<cudf::rounding_method>(rounding_method);
+    auto const policy            = normalize_negative_zero
+                                     ? cudf_spark_jni::negative_zero_policy::NORMALIZE
+                                     : cudf_spark_jni::negative_zero_policy::RETAIN;
+    return cudf::jni::release_as_jlong(
+      cudf_spark_jni::round(*input, decimal_places, method, static_cast<bool>(is_ansi_mode), policy));
+  }
+  CATCH_EXCEPTION_WITH_ROW_INDEX(env, 0);
+}
 }
