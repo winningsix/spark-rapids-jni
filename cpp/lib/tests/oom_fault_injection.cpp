@@ -328,7 +328,6 @@ TEST_F(OomFaultInjection, SelectFirstTrueIndex)
   });
 }
 
-<<<<<<< HEAD
 TEST_F(OomFaultInjection, DictionaryStringsAllNull)
 {
   cudf::test::strings_column_wrapper empty_keys{};
