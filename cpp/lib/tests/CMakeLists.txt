@@ -111,12 +111,17 @@ ConfigureNativeTest(STREAMING_PRIMITIVES PUBLIC_HEADERS_ONLY streaming_primitive
 ConfigureNativeTest(PUSH_CONCAT_SLAB PUBLIC_HEADERS_ONLY push_concat_slab.cpp)
 ConfigureNativeTest(CUCASCADE_SPILL_OPS PUBLIC_HEADERS_ONLY cucascade_spill_ops.cpp)
 ConfigureNativeTest(STAGE_PLAN_EXECUTOR PUBLIC_HEADERS_ONLY stage_plan_executor.cpp)
+ConfigureNativeTest(RTM500_AND_SATURATION_OPS PUBLIC_HEADERS_ONLY rtm500_and_saturation_ops.cpp)
 target_link_options(
   CUCASCADE_SPILL_OPS
   PRIVATE "LINKER:--wrap=cudaMemcpyBatchAsync" "LINKER:--wrap=cudaMemcpyBatchAsync_ptsz"
 )
 target_link_options(
   STAGE_PLAN_EXECUTOR
+  PRIVATE "LINKER:--wrap=cudaMemcpyBatchAsync" "LINKER:--wrap=cudaMemcpyBatchAsync_ptsz"
+)
+target_link_options(
+  RTM500_AND_SATURATION_OPS
   PRIVATE "LINKER:--wrap=cudaMemcpyBatchAsync" "LINKER:--wrap=cudaMemcpyBatchAsync_ptsz"
 )
 if(TARGET kvikio::kvikio)

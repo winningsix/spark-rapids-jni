@@ -131,7 +131,7 @@ TEST_F(ElasticRuntimeTest, CalibrateDeviceLiveAndDerivedBudgets)
   EXPECT_GE(batch_1, batch_2);
   EXPECT_GE(batch_2, batch_8);
   EXPECT_GE(batch_8, 64ULL * kMiB);
-  EXPECT_LE(batch_1, 512ULL * kMiB);
+  EXPECT_LE(batch_1, 549ULL * kMiB);
 
   auto const coal_12 = profile.recommended_coalesce_bytes(12);
   auto const coal_4  = profile.recommended_coalesce_bytes(4);

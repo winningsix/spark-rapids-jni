@@ -19,6 +19,7 @@
 #include <cudf/utilities/memory_resource.hpp>
 
 #include <rmm/device_buffer.hpp>
+#include <rmm/mr/cuda_async_memory_resource.hpp>
 
 #include <cuda_runtime_api.h>
 
@@ -40,14 +41,16 @@ namespace cudf_spark {
 
 namespace {
 
-constexpr std::size_t kOneMiB        = 1'048'576;
-constexpr std::size_t kOneGiB        = 1'073'741'824;
-constexpr std::size_t kMinBatchBytes = std::size_t{64} * kOneMiB;
-constexpr std::size_t kMaxBatchBytes = std::size_t{512} * kOneMiB;
-constexpr std::size_t kMinCoalBytes  = std::size_t{128} * kOneMiB;
-constexpr std::size_t kMaxCoalBytes  = std::size_t{256} * kOneMiB;
-constexpr std::size_t kMinProbeBytes = std::size_t{1} * kOneMiB;
-constexpr std::size_t kMaxProbeBytes = std::size_t{64} * kOneMiB;
+constexpr std::size_t kOneMiB              = 1'048'576;
+constexpr std::size_t kOneGiB              = 1'073'741'824;
+constexpr std::size_t kMinBatchBytes       = std::size_t{64} * kOneMiB;
+constexpr std::size_t kStandardBatchBytes  = std::size_t{512} * kOneMiB;
+constexpr std::size_t kSaturatedBatchBytes = std::size_t{549} * kOneMiB;
+constexpr std::size_t kSaturatedPoolMin    = std::size_t{28} * kOneGiB;
+constexpr std::size_t kMinCoalBytes        = std::size_t{128} * kOneMiB;
+constexpr std::size_t kMaxCoalBytes        = std::size_t{256} * kOneMiB;
+constexpr std::size_t kMinProbeBytes       = std::size_t{1} * kOneMiB;
+constexpr std::size_t kMaxProbeBytes       = std::size_t{64} * kOneMiB;
 
 std::size_t align_down(std::size_t value, std::size_t alignment) noexcept
 {
@@ -218,13 +221,15 @@ double measure_copy_gbps(void* dst,  // NOSONAR
 std::size_t DeviceProfile::recommended_batch_bytes(uint32_t active_streams) const noexcept
 {
   uint32_t const streams = std::max(1U, active_streams);
+  std::size_t const max_batch =
+    recommended_pool_bytes >= kSaturatedPoolMin ? kSaturatedBatchBytes : kStandardBatchBytes;
   std::size_t const pool_cap =
     recommended_pool_bytes > 0
       ? std::max<std::size_t>(kMinBatchBytes, recommended_pool_bytes / std::size_t{8})
-      : kMaxBatchBytes;
-  std::size_t const single_stream_target = std::min<std::size_t>(kMaxBatchBytes, pool_cap);
+      : max_batch;
+  std::size_t const single_stream_target = std::min<std::size_t>(max_batch, pool_cap);
   std::size_t const raw_target =
-    std::clamp<std::size_t>(single_stream_target / streams, kMinBatchBytes, kMaxBatchBytes);
+    std::clamp<std::size_t>(single_stream_target / streams, kMinBatchBytes, max_batch);
   return std::max<std::size_t>(kMinBatchBytes, align_down(raw_target, kOneMiB));
 }
 
@@ -242,7 +247,12 @@ std::size_t DeviceProfile::recommended_coalesce_bytes(uint32_t active_workers) c
 
 void populate_derived_budgets(DeviceProfile& profile) noexcept
 {
-  std::size_t const raw_pool = (profile.free_vram_bytes / std::size_t{10}) * std::size_t{8};
+  // On 32+ GiB GPUs (free >= 31 GiB), allocate 88% so the single-process pool reaches >= 28 GiB;
+  // on smaller GPUs retain 80% headroom.
+  std::size_t const raw_pool =
+    profile.free_vram_bytes >= std::size_t{31} * kOneGiB
+      ? (profile.free_vram_bytes / std::size_t{100}) * std::size_t{88}
+      : (profile.free_vram_bytes / std::size_t{10}) * std::size_t{8};
   profile.recommended_pool_bytes =
     raw_pool >= std::size_t{2} * kOneMiB ? align_down(raw_pool, std::size_t{2} * kOneMiB)
                                          : raw_pool;
@@ -259,14 +269,27 @@ void populate_derived_budgets(DeviceProfile& profile) noexcept
   profile.host_spill_low_watermark_bytes =
     (profile.host_spill_high_watermark_bytes * std::size_t{2}) / std::size_t{3};
 
-  int32_t const sm_permits = std::clamp(profile.sm_count / 13, 2, 8);
+  int32_t const sm_permits = std::clamp(profile.sm_count / 10, 2, 8);
   int32_t const pool_gib =
     static_cast<int32_t>(profile.recommended_pool_bytes / kOneGiB);
-  int32_t const vram_permits = std::clamp(pool_gib / 4 + 1, 2, 8);
+  int32_t const vram_permits =
+    profile.recommended_pool_bytes >= kSaturatedPoolMin ? 8 : std::clamp(pool_gib / 4 + 1, 2, 8);
   int32_t const copy_permits =
-    profile.async_engine_count <= 1 ? 2 : std::clamp(profile.async_engine_count * 3, 2, 8);
+    profile.async_engine_count <= 1 ? 2 : std::clamp(profile.async_engine_count * 4, 2, 8);
   profile.max_concurrent_permits =
     static_cast<uint32_t>(std::min({sm_permits, vram_permits, copy_permits}));
+
+  profile.prefer_single_process = true;
+  profile.recommended_streams   = profile.max_concurrent_permits;
+  profile.max_admission_permits =
+    profile.recommended_streams >= 8U ? 12U : profile.max_concurrent_permits * 2U;
+  profile.async_pool_initial_bytes =
+    std::min<std::size_t>(std::size_t{256} * kOneMiB, profile.recommended_pool_bytes);
+  profile.async_pool_release_threshold_bytes = profile.recommended_pool_bytes;
+  profile.recommended_decode_batch_bytes     = profile.recommended_batch_bytes(1U);
+  profile.recommended_host_rx_pool_bytes =
+    profile.recommended_streams >= 5U ? std::size_t{5'120} * kOneMiB
+                                      : std::size_t{1'536} * kOneMiB;
 }
 
 DeviceProfile calibrate_device(int32_t device_id,
@@ -292,7 +315,11 @@ DeviceProfile calibrate_device(int32_t device_id,
     cudaDeviceGetAttribute(&profile.sm_count, cudaDevAttrMultiProcessorCount, device_id));
   JNI_CUDA_TRY(
     cudaDeviceGetAttribute(&profile.async_engine_count, cudaDevAttrAsyncEngineCount, device_id));
-  profile.host_ram_bytes = query_host_ram_bytes();
+  int32_t mem_pools_supported = 0;
+  JNI_CUDA_TRY(
+    cudaDeviceGetAttribute(&mem_pools_supported, cudaDevAttrMemoryPoolsSupported, device_id));
+  profile.supports_cuda_async_pool = (mem_pools_supported != 0);
+  profile.host_ram_bytes           = query_host_ram_bytes();
 
   std::size_t const max_safe_probe =
     std::max<std::size_t>(kMinProbeBytes, profile.free_vram_bytes / std::size_t{16});
@@ -545,6 +572,66 @@ bool WeightedPermitController::spill_active() const noexcept
 {
   std::scoped_lock<std::mutex> lock{mutex_};
   return spill_active_;
+}
+
+struct CalibratedCudaAsyncPool::Impl {
+  explicit Impl(std::size_t initial_bytes, std::size_t release_threshold_bytes)
+    : resource{initial_bytes, release_threshold_bytes}
+  {
+  }
+  rmm::mr::cuda_async_memory_resource resource;
+};
+
+CalibratedCudaAsyncPool::CalibratedCudaAsyncPool(DeviceProfile const& profile)
+  : CalibratedCudaAsyncPool(
+      profile.async_pool_initial_bytes > 0 ? profile.async_pool_initial_bytes
+                                           : std::size_t{256} * kOneMiB,
+      profile.async_pool_release_threshold_bytes > 0 ? profile.async_pool_release_threshold_bytes
+                                                     : profile.recommended_pool_bytes,
+      profile.device_id)
+{
+}
+
+CalibratedCudaAsyncPool::CalibratedCudaAsyncPool(std::size_t initial_pool_bytes,
+                                                 std::size_t release_threshold_bytes,
+                                                 int32_t device_id)
+{
+  SRJ_FUNC_RANGE();
+  ScopedDeviceSwitch dev_guard{device_id};
+  std::size_t const safe_initial = std::max<std::size_t>(kOneMiB, initial_pool_bytes);
+  std::size_t const safe_release = std::max<std::size_t>(safe_initial, release_threshold_bytes);
+  impl_                          = std::make_unique<Impl>(safe_initial, safe_release);
+}
+
+CalibratedCudaAsyncPool::~CalibratedCudaAsyncPool() = default;
+
+cudaMemPool_t CalibratedCudaAsyncPool::pool_handle() const noexcept
+{
+  return impl_ ? impl_->resource.pool_handle() : nullptr;
+}
+
+cuda::mr::device_resource_ref CalibratedCudaAsyncPool::resource_ref() noexcept
+{
+  return cuda::mr::device_resource_ref{impl_->resource};
+}
+
+uint64_t CalibratedCudaAsyncPool::used_mem_high_bytes() const
+{
+  uint64_t peak = 0;
+  if (impl_ != nullptr && impl_->resource.pool_handle() != nullptr) {
+    JNI_CUDA_TRY(
+      cudaMemPoolGetAttribute(impl_->resource.pool_handle(), cudaMemPoolAttrUsedMemHigh, &peak));
+  }
+  return peak;
+}
+
+void CalibratedCudaAsyncPool::reset_used_mem_high()
+{
+  uint64_t zero = 0;
+  if (impl_ != nullptr && impl_->resource.pool_handle() != nullptr) {
+    JNI_CUDA_TRY(
+      cudaMemPoolSetAttribute(impl_->resource.pool_handle(), cudaMemPoolAttrUsedMemHigh, &zero));
+  }
 }
 
 }  // namespace cudf_spark

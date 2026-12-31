@@ -73,7 +73,7 @@ public final class NativeElasticRuntimeSmoke {
     long b1 = cal.recommendedBatchBytes(1);
     long b4 = cal.recommendedBatchBytes(4);
     long b8 = cal.recommendedBatchBytes(8);
-    assert b1 >= b4 && b4 >= b8 && b8 >= 64L * 1_048_576L && b1 <= 512L * 1_048_576L;
+    assert b1 >= b4 && b4 >= b8 && b8 >= 64L * 1_048_576L && b1 <= 549L * 1_048_576L;
 
     long c12 = cal.recommendedCoalesceBytes(12);
     long c4 = cal.recommendedCoalesceBytes(4);

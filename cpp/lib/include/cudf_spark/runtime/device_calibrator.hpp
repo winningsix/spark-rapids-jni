@@ -20,12 +20,15 @@
 
 #include <cudf/utilities/default_stream.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda/stream>
+#include <cuda_runtime_api.h>
 
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 
 namespace cudf_spark {
@@ -67,8 +70,25 @@ struct DeviceProfile {
   std::size_t host_spill_low_watermark_bytes{0};
   uint32_t max_concurrent_permits{2};
 
+  /// Single-process multi-stream concurrency (`8` streams on `>= 28 GiB` pools with `>= 2` DMA CEs).
+  uint32_t recommended_streams{2};
+  /// Admission cap (`12` permits when `recommended_streams >= 8`) to keep decode/compute/pack full.
+  uint32_t max_admission_permits{4};
+  /// Single-process execution preferred over multi-process / MPS to share broadcast caches & pool.
+  bool prefer_single_process{true};
+  /// Whether the device supports stream-ordered CUDA memory pools (`cudaMemPool_t`).
+  bool supports_cuda_async_pool{false};
+  /// Initial RMM CUDA async pool bytes (`256 MiB` capped to pool).
+  std::size_t async_pool_initial_bytes{0};
+  /// Stream-ordered async pool release threshold (`recommended_pool_bytes`).
+  std::size_t async_pool_release_threshold_bytes{0};
+  /// Optimal single-stream Parquet/scan batch target (`549 MiB` on `>= 28 GiB` pools).
+  std::size_t recommended_decode_batch_bytes{0};
+  /// Pinned host Parquet RX staging pool target (`5 GiB` when `recommended_streams >= 5`).
+  std::size_t recommended_host_rx_pool_bytes{0};
+
   /**
-   * @brief Compute hybrid chunking target batch size (`64 MiB .. 512 MiB`) scaling inversely with
+   * @brief Compute hybrid chunking target batch size (`64 MiB .. 549 MiB`) scaling inversely with
    * active stream concurrency.
    *
    * @param active_streams Number of concurrently active execution streams.
@@ -84,6 +104,45 @@ struct DeviceProfile {
    * @return Recommended coalesce target size in bytes, aligned to `1 MiB`.
    */
   [[nodiscard]] std::size_t recommended_coalesce_bytes(uint32_t active_workers) const noexcept;
+};
+
+/**
+ * @brief RAII wrapper around an RMM stream-ordered CUDA async memory pool (`cudaMemPool_t`)
+ * calibrated from a `DeviceProfile`, exposing high-watermark telemetry (`cudaMemPoolAttrUsedMemHigh`).
+ */
+class CalibratedCudaAsyncPool {
+ public:
+  /**
+   * @brief Construct a stream-ordered CUDA async memory pool from a calibrated `DeviceProfile`.
+   *
+   * @param profile Calibrated device profile supplying initial and release-threshold pool sizes.
+   */
+  explicit CalibratedCudaAsyncPool(DeviceProfile const& profile);
+
+  /**
+   * @brief Construct a stream-ordered CUDA async memory pool with explicit byte thresholds.
+   *
+   * @param initial_pool_bytes Initial pool allocation size in bytes.
+   * @param release_threshold_bytes Release threshold in bytes before returning pages to OS/driver.
+   * @param device_id Target CUDA device ordinal.
+   */
+  CalibratedCudaAsyncPool(std::size_t initial_pool_bytes,
+                          std::size_t release_threshold_bytes,
+                          int32_t device_id = 0);
+
+  ~CalibratedCudaAsyncPool();
+
+  CalibratedCudaAsyncPool(CalibratedCudaAsyncPool const&)            = delete;
+  CalibratedCudaAsyncPool& operator=(CalibratedCudaAsyncPool const&) = delete;
+
+  [[nodiscard]] cudaMemPool_t pool_handle() const noexcept;
+  [[nodiscard]] cuda::mr::device_resource_ref resource_ref() noexcept;
+  [[nodiscard]] uint64_t used_mem_high_bytes() const;
+  void reset_used_mem_high();
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
 };
 
 /**

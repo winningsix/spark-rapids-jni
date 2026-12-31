@@ -17,6 +17,7 @@
 package com.nvidia.spark.rapids.jni.kudo;
 
 import ai.rapids.cudf.*;
+import java.lang.ref.Reference;
 
 /**
  * Right now this is just to provide access to the underlying C++ APIs. In the future it should hopefully
@@ -63,6 +64,7 @@ public class KudoGpuSerializer {
       success = true;
       return ret;
     } finally {
+      Reference.reachabilityFence(table);
       if (!success) {
         if (ret[0] != null) {
           ret[0].close();
@@ -77,13 +79,62 @@ public class KudoGpuSerializer {
   public static Table assembleFromDeviceRaw(Schema schema,
                                             DeviceMemoryBuffer partitions,
                                             DeviceMemoryBuffer offsets) {
-    AssembleResult result = assembleFromDeviceRawNative(
-        partitions.getAddress(), partitions.getLength(),
-        offsets.getAddress(), offsets.getLength(),
-        schema.getFlattenedNumChildren(),
-        schema.getFlattenedTypeIds(),
-        schema.getFlattenedTypeScales());
+    AssembleResult result;
+    try {
+      result = assembleFromDeviceRawNative(
+          partitions.getAddress(), partitions.getLength(),
+          offsets.getAddress(), offsets.getLength(),
+          schema.getFlattenedNumChildren(),
+          schema.getFlattenedTypeIds(),
+          schema.getFlattenedTypeScales());
+    } finally {
+      Reference.reachabilityFence(partitions);
+      Reference.reachabilityFence(offsets);
+    }
+    return buildTableFromAssembleResult(result);
+  }
 
+  /**
+   * Assemble multiple disjoint device-resident Kudo {@code "KUD0"} partition buffers directly into
+   * a single {@link Table} in one pass without allocating an intermediate concatenated device
+   * buffer.
+   *
+   * <p>Input {@link DeviceMemoryBuffer} frames are borrowed for the duration of the call and
+   * retained by the caller.
+   */
+  public static Table assembleFromDeviceFrames(Schema schema, DeviceMemoryBuffer... frames) {
+    if (schema == null) {
+      throw new IllegalArgumentException("schema cannot be null");
+    }
+    int count = frames == null ? 0 : frames.length;
+    long[] addrs = new long[count];
+    long[] lens = new long[count];
+    for (int i = 0; i < count; ++i) {
+      if (frames[i] == null) {
+        throw new IllegalArgumentException("Frame at index " + i + " is null");
+      }
+      addrs[i] = frames[i].getAddress();
+      lens[i] = frames[i].getLength();
+    }
+    AssembleResult result;
+    try {
+      result = assembleFramesFromDeviceRawNative(
+          addrs,
+          lens,
+          schema.getFlattenedNumChildren(),
+          schema.getFlattenedTypeIds(),
+          schema.getFlattenedTypeScales());
+    } finally {
+      if (frames != null) {
+        for (DeviceMemoryBuffer f : frames) {
+          Reference.reachabilityFence(f);
+        }
+      }
+    }
+    return buildTableFromAssembleResult(result);
+  }
+
+  private static Table buildTableFromAssembleResult(AssembleResult result) {
     DeviceMemoryBuffer singleBuffer = DeviceMemoryBuffer.fromRmm(
         result.getBufferAddress(), result.getBufferSize(), result.getBufferHandle());
 
@@ -127,5 +178,12 @@ public class KudoGpuSerializer {
                                                                    int[] flattenedNumChildren,
                                                                    int[] flattenedTypeIds,
                                                                    int[] flattenedTypeScales);
+
+  private static native AssembleResult assembleFramesFromDeviceRawNative(
+      long[] frameAddrs,
+      long[] frameLens,
+      int[] flattenedNumChildren,
+      int[] flattenedTypeIds,
+      int[] flattenedTypeScales);
 
 }

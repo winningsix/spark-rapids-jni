@@ -350,6 +350,7 @@ add_library(
   src/NativeFileSourceJni.cpp
   src/NativeParquetJni.cpp
   src/NativePipelineOpsJni.cpp
+  src/NativeRtmKernelsJni.cpp
   src/NativeStageExecutorJni.cpp
   src/NativeSubstraitExprJni.cpp
   src/NumberConverterJni.cpp
@@ -534,7 +535,11 @@ if(CUDF_SPARK_JNI_BUILD_TESTS AND OPS_CUDF_JAVA_CLASSPATH)
     "${CMAKE_CURRENT_SOURCE_DIR}/../java/${_ops_package}/NativeElasticRuntime.java"
     "${CMAKE_CURRENT_SOURCE_DIR}/../../test/java/${_ops_package}/NativeElasticRuntimeSmoke.java"
     "${CMAKE_CURRENT_SOURCE_DIR}/../java/${_ops_package}/NativeStageExecutor.java"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../../test/java/${_ops_package}/NativeStageExecutorSmoke.java")
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../test/java/${_ops_package}/NativeStageExecutorSmoke.java"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../java/${_ops_package}/ExactReduction.java"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../java/${_ops_package}/PackedPages.java"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../java/${_ops_package}/kudo/KudoGpuSerializer.java"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../test/java/${_ops_package}/NativeRtmKernelsSmoke.java")
   add_custom_command(OUTPUT "${_ops_classes}/${_ops_package}/NativePipelineOpsSmoke.class"
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${_ops_classes}"
     COMMAND "${Java_JAVAC_EXECUTABLE}" -cp "${OPS_CUDF_JAVA_CLASSPATH}"
@@ -574,6 +579,11 @@ if(CUDF_SPARK_JNI_BUILD_TESTS AND OPS_CUDF_JAVA_CLASSPATH)
             "-Dai.rapids.cudf.lib-native-dir=${_ops_lib_dir}"
             -cp "${_ops_classes}:${OPS_CUDF_JAVA_CLASSPATH}"
             com.nvidia.spark.rapids.jni.NativeStageExecutorSmoke)
+  add_test(NAME RTM_KERNELS_JNI
+    COMMAND "${Java_JAVA_EXECUTABLE}" -ea -Xcheck:jni
+            "-Dai.rapids.cudf.lib-native-dir=${_ops_lib_dir}"
+            -cp "${_ops_classes}:${OPS_CUDF_JAVA_CLASSPATH}"
+            com.nvidia.spark.rapids.jni.NativeRtmKernelsSmoke)
 endif()
 
 # ##################################################################################################

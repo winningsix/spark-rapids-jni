@@ -34,16 +34,24 @@ set(_expected_headers
   memory_estimator.hpp
   ops/agg_window.hpp
   ops/batch.hpp
+  ops/exact_reduction.hpp
   ops/io_parquet.hpp
   ops/join_chain.hpp
   ops/join_chain_executor.hpp
+  ops/kudo_split_assemble.hpp
+  ops/nested_parquet_sink.hpp
+  ops/packed_pages.hpp
   ops/parquet_io.hpp
+  ops/partial_rank.hpp
   ops/partial_stage.hpp
   ops/push_concat_slab.hpp
   ops/shuffle_router.hpp
   ops/subgraph_executor.hpp
   parquet_page_coalesce.hpp
   parquet_page_upload.hpp
+  plan/stage_plan_ir.hpp
+  spill/cucascade_pool.hpp
+  spill/out_of_core_ops.hpp
   streaming_pre_agg.hpp
   strings.hpp
   data/logical_type.hpp
@@ -90,9 +98,13 @@ file(WRITE "${_src_dir}/main.cpp" [=[
 #include <cudf_spark/json_path.hpp>
 #include <cudf_spark/memory_estimator.hpp>
 #include <cudf_spark/multiply.hpp>
+#include <cudf_spark/ops/exact_reduction.hpp>
+#include <cudf_spark/ops/kudo_split_assemble.hpp>
+#include <cudf_spark/ops/packed_pages.hpp>
 #include <cudf_spark/ops/push_concat_slab.hpp>
 #include <cudf_spark/parquet_page_coalesce.hpp>
 #include <cudf_spark/round_float.hpp>
+#include <cudf_spark/runtime/device_calibrator.hpp>
 
 #include <cudf/column/column_factories.hpp>
 #include <cudf/fixed_point/fixed_point.hpp>
@@ -127,6 +139,18 @@ int main()
   if (mul_col->size() != 0 || mul_col->type().id() != cudf::type_id::INT32) { return 4; }
 
   cudf_spark_jni::throw_row_error_if_any(*empty_i32, *mul_col);
+  if (cudf_spark::exact_reduce_runs_scratch_bytes() == 0) { return 9; }
+  auto const bloom_p = cudf_spark::compute_hybrid_bloom_params(1'024);
+  if (bloom_p.num_bits < 65'536 || bloom_p.num_hashes <= 0) { return 10; }
+  cudf_spark::DeviceProfile prof{};
+  prof.free_vram_bytes    = std::size_t{32} << 30;
+  prof.total_vram_bytes   = std::size_t{32} << 30;
+  prof.sm_count           = 84;
+  prof.async_engine_count = 2;
+  cudf_spark::populate_derived_budgets(prof);
+  if (prof.recommended_streams != 8 || prof.recommended_batch_bytes(1) != (std::size_t{549} << 20)) {
+    return 11;
+  }
   return 0;
 }
 ]=])

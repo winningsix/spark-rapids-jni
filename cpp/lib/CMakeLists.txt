@@ -344,11 +344,14 @@ add_library(
   src/datetime/session_timezone.cpp
   src/json/json_eval.cu
   src/ops/agg_window.cu
+  src/ops/exact_reduction.cu
   src/ops/frames.cu
   src/ops/io_parquet.cu
   src/ops/join_chain.cu
   src/ops/join_chain_executor.cu
+  src/ops/kudo_split_assemble.cu
   src/ops/nested_parquet_sink.cu
+  src/ops/packed_pages.cu
   src/ops/parquet_io.cu
   src/ops/parquet_sink.cpp
   src/ops/partial_rank.cu
@@ -422,10 +425,13 @@ target_sources(
            "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/memory_estimator.hpp"
            "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/ops/agg_window.hpp"
            "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/ops/batch.hpp"
+           "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/ops/exact_reduction.hpp"
            "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/ops/io_parquet.hpp"
            "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/ops/join_chain.hpp"
            "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/ops/join_chain_executor.hpp"
+           "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/ops/kudo_split_assemble.hpp"
            "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/ops/nested_parquet_sink.hpp"
+           "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/ops/packed_pages.hpp"
            "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/ops/parquet_io.hpp"
            "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/ops/partial_rank.hpp"
            "${CUDF_SPARK_LIB_SOURCE_DIR}/include/cudf_spark/ops/partial_stage.hpp"
