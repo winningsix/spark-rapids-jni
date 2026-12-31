@@ -24,8 +24,6 @@
 #include <cudf/scalar/scalar.hpp>
 #include <cudf_spark/dictionary_strings.hpp>
 
-#include <rmm/device_buffer.hpp>
-
 #include <bit>
 #include <memory>
 #include <utility>
@@ -44,13 +42,13 @@ std::unique_ptr<cudf::column> to_owned_column(cudf_spark_jni::dictionary_string_
       : cudf::slice(indices_child, {res.output.offset(), res.output.offset() + res.output.size()})
           .front();
   auto indices_col = std::make_unique<cudf::column>(logical_indices);
-  auto null_mask   = res.output.nullable() ? cudf::copy_bitmask(res.output) : rmm::device_buffer{};
+  auto null_mask   = res.output.nullable()
+                       ? cudf::copy_bitmask(res.output)
+                       : cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED);
   auto const nulls = res.output.nullable()
                        ? (res.output.null_count() >= 0
                             ? res.output.null_count()
-                            : cudf::null_count(static_cast<cudf::bitmask_type const*>(null_mask.data()),
-                                               0,
-                                               res.output.size()))
+                            : cudf::null_count(null_mask.data(), 0, res.output.size()))
                        : 0;
   return cudf::make_dictionary_column(
     std::move(res.storage), std::move(indices_col), std::move(null_mask), nulls);
